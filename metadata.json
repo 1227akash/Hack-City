@@ -1,0 +1,6 @@
+{
+  "name": "Hack City: AI-Powered NPC System",
+  "description": "A neon Vice City-inspired interactive AI NPC simulation powered by Gemini 2.5 Flash with live world state, persistent character memories, voice I/O, and heist investigation.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

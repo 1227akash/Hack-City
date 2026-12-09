@@ -1,0 +1,2391 @@
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import {
+  Camera,
+  Car,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  Compass,
+  MessageSquare,
+  Moon,
+  Navigation,
+  Sunset,
+} from 'lucide-react';
+import { computeDayNightTheme } from '../game/dayNightTheme';
+import { EMOTION_STYLES, NPC_ORDER, NPC_PROFILES } from '../data/npcs';
+import {
+  BUILDINGS,
+  CHECKPOINT_BARRICADES,
+  INITIAL_VEHICLES,
+  NPC_PLACEMENTS,
+  PALM_TREES,
+  PIER_RECT,
+  ROAD_RECTS,
+  STREET_LIGHTS,
+  WATER_RECT,
+  WORLD_HEIGHT,
+  WORLD_WIDTH,
+  isPositionBlocked,
+  type ParkedVehicle,
+} from '../game/cityLayout';
+import {
+  createBuilding3D,
+  createCharacterModel,
+  createContactShadowTexture,
+  createGetawayBoat3D,
+  createPalmTree3D,
+  createPoliceChopper3D,
+  createQuestBeacon3D,
+  createStreetLamp3D,
+  createVehicleModel,
+  createWindowTexture,
+  type CharacterRig,
+  type VehicleRig,
+} from '../game/models3d';
+import type {
+  NpcEmotion,
+  NpcId,
+  NpcRuntimeState,
+  SideQuest,
+  SpatialObservationType,
+  WorldEffectsState,
+  WorldState,
+} from '../types/simulation';
+
+const SCALE = 10; // 10 layout pixels = 1 Three.js meter (220m x 150m city)
+const PIER9_INTERCEPT_POS = { x: 420, y: 1345 };
+
+const EMOTION_RING_HEX: Record<NpcEmotion, number> = {
+  Neutral: 0x38bdf8,
+  Friendly: 0x10b981,
+  Suspicious: 0xf59e0b,
+  Angry: 0xef4444,
+  Panicked: 0xf43f8e,
+};
+
+const NPC_PATROL_ROUTES: Record<
+  NpcId,
+  {
+    patrol: Array<{ x: number; y: number }>;
+    shelter: { x: number; y: number };
+  }
+> = {
+  marco: {
+    patrol: [
+      { x: 455, y: 1085 },
+      { x: 486, y: 1126 },
+      { x: 438, y: 1110 },
+    ],
+    shelter: { x: 448, y: 1072 },
+  },
+  elena: {
+    patrol: [
+      { x: 1525, y: 735 },
+      { x: 1554, y: 762 },
+      { x: 1495, y: 752 },
+    ],
+    shelter: { x: 1515, y: 726 },
+  },
+  marcus: {
+    patrol: [
+      { x: 1070, y: 260 },
+      { x: 1105, y: 274 },
+      { x: 1045, y: 272 },
+    ],
+    shelter: { x: 1068, y: 252 },
+  },
+};
+
+function getAmbientBark(
+  id: NpcId,
+  emotion: NpcEmotion,
+  weather: WorldState['weather'],
+  cityEvent: WorldState['cityEvent'],
+  inCarName: string | null,
+  pier9Active: boolean
+): string {
+  if (inCarName) {
+    if (id === 'marco') return `Nice ${inCarName.split(' ').pop()} — pop the hood if you want real torque.`;
+    if (id === 'elena') return 'Whoa, watch the wet curb! Want an espresso to-go?';
+    return 'Nice wheels. Hope those plates are clean tonight.';
+  }
+  if (pier9Active && id === 'marcus') {
+    return 'Getaway boat is at Harbor Pier 9 — move in now!';
+  }
+  if (emotion === 'Angry') {
+    if (id === 'marco') return 'Back off before I swing this wrench.';
+    if (id === 'elena') return 'Please leave my café alone!';
+    return 'Watch yourself. You are one step from cuffs.';
+  }
+  if (emotion === 'Panicked') {
+    if (id === 'elena') return 'Did you hear those sirens? Stay low!';
+    if (id === 'marco') return 'Too much heat on the docks tonight…';
+    return 'My cover might be blown. Keep moving.';
+  }
+  if (weather === 'Heavy Neon Rain') {
+    if (id === 'marco') return 'Acid rain rusts good chrome. Step under the bay.';
+    if (id === 'elena') return 'Brutal downpour — hot oat espresso inside!';
+    return 'Rain washes away tracks, not motives.';
+  }
+  if (cityEvent === 'Police Checkpoint Lockdown') {
+    if (id === 'marco') return 'VCPD locked the bridges. Bad night for loud exhausts.';
+    if (id === 'elena') return 'Checkpoint lights everywhere tonight…';
+    return 'Lockdown holds the rat in the cage.';
+  }
+  if (emotion === 'Friendly') {
+    if (id === 'marco') return 'Hey, good to see someone who respects real steel.';
+    if (id === 'elena') return 'Hey friend! Fresh midnight roast just finished.';
+    return 'Good timing. Got fresh intel for the case?';
+  }
+  if (id === 'marco') return 'You buying parts or wasting my midnight?';
+  if (id === 'elena') return 'Late night in Hack City — rough shift out there?';
+  return 'Step into the light. Let me see who you are.';
+}
+
+// Pre-allocated scratch vectors (zero GC in render loop)
+const _camTarget = new THREE.Vector3();
+const _camDesired = new THREE.Vector3();
+const _projVec = new THREE.Vector3();
+const _rayMouse = new THREE.Vector2();
+const _rayHit = new THREE.Vector3();
+const _groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+const _targetFogColor = new THREE.Color();
+const _targetHemiSky = new THREE.Color();
+const _targetHemiGround = new THREE.Color();
+const _targetKeyColor = new THREE.Color();
+const _targetRimColor = new THREE.Color();
+const _targetOceanColor = new THREE.Color();
+
+interface HackCityWorldProps {
+  world: WorldState;
+  activeNpcId: NpcId;
+  npcs: Record<NpcId, NpcRuntimeState>;
+  worldEffects: WorldEffectsState;
+  activeQuest: SideQuest | null;
+  npcSpeechBubbles: Partial<Record<NpcId, { text: string; expiresAt: number }>>;
+  teleportTarget: { npcId: NpcId; nonce: number } | null;
+  onTalkToNpc: (npcId: NpcId) => void;
+  onFocusNpc: (npcId: NpcId) => void;
+  onVehicleChange?: (vehicleName: string | null) => void;
+  onCompletePier9Sting?: () => void;
+  onCompleteSideQuest?: (questId: string) => void;
+  onSpatialObservation?: (obs: {
+    type: SpatialObservationType;
+    npcId: NpcId;
+    summary: string;
+  }) => void;
+  onSetClockMinutes?: (minutes: number) => void;
+}
+
+interface AmbientTraffic {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  angle: number;
+  isPolice: boolean;
+  rig: VehicleRig;
+}
+
+interface ProjectedNpcLabel {
+  id: NpcId;
+  x: number;
+  y: number;
+  visible: boolean;
+  bubbleText: string | null;
+}
+
+interface HudState {
+  nearbyNpcId: NpcId | null;
+  nearbyVehicleName: string | null;
+  inVehicleName: string | null;
+  nearPier9Sting: boolean;
+  nearActiveQuest: boolean;
+  espressoSecondsLeft: number;
+  districtName: string;
+  speedMph: number;
+  cameraMode: 'chase' | 'aerial';
+  labels: Record<NpcId, ProjectedNpcLabel>;
+}
+
+function getDistrictLabel(x: number, y: number): string {
+  if (y > 930 && x < 700) return 'Neon Docks · Pier 9';
+  if (y < 420 && x < 680) return 'Downtown Bank Plaza';
+  if (y < 420 && x >= 680 && x < 1300) return 'Rooftop Overlook';
+  if (x >= 1300 && y >= 420 && y <= 960) return 'Midnight Synth Strip';
+  if (y > 950) return 'Vice Harbor Waterfront';
+  return 'Hack City Boulevard';
+}
+
+function detectSoftwareWebGL(): boolean {
+  try {
+    const probe = document.createElement('canvas');
+    const gl = probe.getContext('webgl2') || probe.getContext('webgl');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param));
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return true;
+  }
+}
+
+export function HackCityWorld({
+  world,
+  activeNpcId,
+  npcs,
+  worldEffects,
+  activeQuest,
+  npcSpeechBubbles,
+  teleportTarget,
+  onTalkToNpc,
+  onFocusNpc,
+  onVehicleChange,
+  onCompletePier9Sting,
+  onCompleteSideQuest,
+  onSpatialObservation,
+  onSetClockMinutes,
+}: HackCityWorldProps) {
+  const mountRef = useRef<HTMLDivElement | null>(null);
+  const radarRef = useRef<HTMLCanvasElement | null>(null);
+
+  const worldRef = useRef(world);
+  worldRef.current = world;
+
+  const npcsRef = useRef(npcs);
+  npcsRef.current = npcs;
+
+  const worldEffectsRef = useRef(worldEffects);
+  worldEffectsRef.current = worldEffects;
+
+  const activeQuestRef = useRef<SideQuest | null>(activeQuest);
+  activeQuestRef.current = activeQuest;
+
+  const speechBubblesRef = useRef(npcSpeechBubbles);
+  speechBubblesRef.current = npcSpeechBubbles;
+
+  const onTalkRef = useRef(onTalkToNpc);
+  onTalkRef.current = onTalkToNpc;
+
+  const onFocusRef = useRef(onFocusNpc);
+  onFocusRef.current = onFocusNpc;
+
+  const onVehicleChangeRef = useRef(onVehicleChange);
+  onVehicleChangeRef.current = onVehicleChange;
+
+  const onCompletePier9Ref = useRef(onCompletePier9Sting);
+  onCompletePier9Ref.current = onCompletePier9Sting;
+
+  const onCompleteQuestRef = useRef(onCompleteSideQuest);
+  onCompleteQuestRef.current = onCompleteSideQuest;
+
+  const onSpatialObsRef = useRef(onSpatialObservation);
+  onSpatialObsRef.current = onSpatialObservation;
+
+  const spatialCooldownRef = useRef<Record<string, number>>({});
+
+  const [webglLost, setWebglLost] = useState(false);
+
+  const keysRef = useRef<Set<string>>(new Set());
+  const dpadRef = useRef({ up: false, down: false, left: false, right: false });
+
+  // Dynamic NPC live positions & patrol state
+  const npcAgentsRef = useRef<
+    Record<
+      NpcId,
+      {
+        x: number;
+        y: number;
+        waypointIdx: number;
+        waitTimer: number;
+        walkCycle: number;
+        barkText: string | null;
+        barkUntil: number;
+        lastBarkAt: number;
+      }
+    >
+  >({
+    marco: {
+      x: NPC_PLACEMENTS.marco.x,
+      y: NPC_PLACEMENTS.marco.y,
+      waypointIdx: 0,
+      waitTimer: 2.0,
+      walkCycle: 0,
+      barkText: null,
+      barkUntil: 0,
+      lastBarkAt: 0,
+    },
+    elena: {
+      x: NPC_PLACEMENTS.elena.x,
+      y: NPC_PLACEMENTS.elena.y,
+      waypointIdx: 0,
+      waitTimer: 3.0,
+      walkCycle: 0,
+      barkText: null,
+      barkUntil: 0,
+      lastBarkAt: 0,
+    },
+    marcus: {
+      x: NPC_PLACEMENTS.marcus.x,
+      y: NPC_PLACEMENTS.marcus.y,
+      waypointIdx: 0,
+      waitTimer: 1.5,
+      walkCycle: 0,
+      barkText: null,
+      barkUntil: 0,
+      lastBarkAt: 0,
+    },
+  });
+
+  // Playable character & camera mutable 3D state
+  const playerRef = useRef({
+    x: NPC_PLACEMENTS[activeNpcId].spawnPlayerX,
+    y: NPC_PLACEMENTS[activeNpcId].spawnPlayerY,
+    angle: Math.PI, // 2D heading in radians (0 = +X, PI/2 = +Z)
+    walkCycle: 0,
+    inVehicleId: null as string | null,
+  });
+
+  const cameraCtrlRef = useRef({
+    mode: 'chase' as 'chase' | 'aerial',
+    yawOffset: 0,
+    distance: 14.5,
+    dragging: false,
+    lastMouseX: 0,
+  });
+
+  const waypointRef = useRef<{ x: number; y: number } | null>(null);
+  const vehiclesRef = useRef<ParkedVehicle[]>(
+    INITIAL_VEHICLES.map((v) => ({ ...v }))
+  );
+
+  const [hud, setHud] = useState<HudState>({
+    nearbyNpcId: activeNpcId,
+    nearbyVehicleName: null,
+    inVehicleName: null,
+    nearPier9Sting: false,
+    nearActiveQuest: false,
+    espressoSecondsLeft: 0,
+    districtName: getDistrictLabel(
+      NPC_PLACEMENTS[activeNpcId].spawnPlayerX,
+      NPC_PLACEMENTS[activeNpcId].spawnPlayerY
+    ),
+    speedMph: 0,
+    cameraMode: 'chase',
+    labels: {
+      marco: { id: 'marco', x: 0, y: 0, visible: false, bubbleText: null },
+      elena: { id: 'elena', x: 0, y: 0, visible: false, bubbleText: null },
+      marcus: { id: 'marcus', x: 0, y: 0, visible: false, bubbleText: null },
+    },
+  });
+
+  // Fast-travel when selecting an NPC card in sidebar
+  useEffect(() => {
+    if (!teleportTarget) return;
+    const spot = NPC_PLACEMENTS[teleportTarget.npcId];
+    const agent = npcAgentsRef.current[teleportTarget.npcId];
+    playerRef.current.inVehicleId = null;
+    onVehicleChangeRef.current?.(null);
+    playerRef.current.x = spot.spawnPlayerX;
+    playerRef.current.y = spot.spawnPlayerY;
+    playerRef.current.angle = Math.atan2(
+      agent.y - spot.spawnPlayerY,
+      agent.x - spot.spawnPlayerX
+    );
+    waypointRef.current = null;
+  }, [teleportTarget]);
+
+  const toggleVehicleAction = () => {
+    const p = playerRef.current;
+    const isCheckpoint =
+      worldRef.current.cityEvent === 'Police Checkpoint Lockdown';
+
+    if (p.inVehicleId) {
+      const car = vehiclesRef.current.find((v) => v.id === p.inVehicleId);
+      if (car) {
+        car.speed = 0;
+        const exitAngles = [
+          car.angle - Math.PI / 2,
+          car.angle + Math.PI / 2,
+          car.angle + Math.PI,
+        ];
+        for (const a of exitAngles) {
+          const ex = car.x + Math.cos(a) * 44;
+          const ey = car.y + Math.sin(a) * 44;
+          if (!isPositionBlocked(ex, ey, 14, isCheckpoint, true)) {
+            p.x = ex;
+            p.y = ey;
+            break;
+          }
+        }
+      }
+      p.inVehicleId = null;
+      onVehicleChangeRef.current?.(null);
+      waypointRef.current = null;
+      return;
+    }
+
+    let best: ParkedVehicle | null = null;
+    let bestDist = 72;
+    for (const v of vehiclesRef.current) {
+      const d = Math.hypot(v.x - p.x, v.y - p.y);
+      if (d < bestDist) {
+        bestDist = d;
+        best = v;
+      }
+    }
+    if (best) {
+      p.inVehicleId = best.id;
+      p.x = best.x;
+      p.y = best.y;
+      p.angle = best.angle;
+      onVehicleChangeRef.current?.(best.name);
+      waypointRef.current = null;
+    }
+  };
+
+  const triggerTalkAction = () => {
+    const p = playerRef.current;
+    // Check Harbor Pier 9 Sting intercept first
+    if (
+      worldEffectsRef.current.pier9StingActive &&
+      !worldEffectsRef.current.pier9Arrested
+    ) {
+      const pierDist = Math.hypot(
+        PIER9_INTERCEPT_POS.x - p.x,
+        PIER9_INTERCEPT_POS.y - p.y
+      );
+      if (pierDist < 145) {
+        onCompletePier9Ref.current?.();
+        return;
+      }
+    }
+
+    // Check active dynamic side-quest beacon arrival
+    const q = activeQuestRef.current;
+    if (q && q.status === 'active') {
+      const qDist = Math.hypot(q.targetX - p.x, q.targetY - p.y);
+      if (qDist < 125) {
+        onCompleteQuestRef.current?.(q.id);
+        return;
+      }
+    }
+
+    let nearest: NpcId | null = null;
+    let bestDist = 125;
+    for (const id of NPC_ORDER) {
+      const agent = npcAgentsRef.current[id];
+      const d = Math.hypot(agent.x - p.x, agent.y - p.y);
+      if (d < bestDist) {
+        bestDist = d;
+        nearest = id;
+      }
+    }
+    if (nearest) {
+      onTalkRef.current(nearest);
+    }
+  };
+
+  const toggleCameraMode = () => {
+    cameraCtrlRef.current.mode =
+      cameraCtrlRef.current.mode === 'chase' ? 'aerial' : 'chase';
+    setHud((prev) => ({
+      ...prev,
+      cameraMode: cameraCtrlRef.current.mode,
+    }));
+  };
+
+  // Keyboard listener (ignores inputs/selects)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      const key = e.key.toLowerCase();
+      if (
+        [
+          'w',
+          'a',
+          's',
+          'd',
+          'q',
+          'r',
+          'arrowup',
+          'arrowdown',
+          'arrowleft',
+          'arrowright',
+          'shift',
+        ].includes(key)
+      ) {
+        keysRef.current.add(key);
+        if (key !== 'q' && key !== 'r') waypointRef.current = null;
+      } else if (key === 'e') {
+        e.preventDefault();
+        triggerTalkAction();
+      } else if (key === 'f') {
+        e.preventDefault();
+        toggleVehicleAction();
+      } else if (key === 'c') {
+        e.preventDefault();
+        toggleCameraMode();
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      keysRef.current.delete(e.key.toLowerCase());
+    };
+
+    const onBlur = () => {
+      keysRef.current.clear();
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, []);
+
+  // Main Three.js WebGL 3D Scene Initialization & Loop
+  useEffect(() => {
+    const container = mountRef.current;
+    if (!container) return;
+
+    const isSoftwareGl = detectSoftwareWebGL();
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: !isSoftwareGl,
+        alpha: true,
+        powerPreference: 'high-performance',
+      });
+    } catch {
+      setWebglLost(true);
+      return;
+    }
+
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.15;
+    renderer.setClearColor(0x000000, 0);
+    renderer.setPixelRatio(
+      isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2)
+    );
+    renderer.shadowMap.enabled = !isSoftwareGl;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+    const canvas = renderer.domElement;
+    canvas.style.width = '100%';
+    canvas.style.height = '100%';
+    canvas.style.display = 'block';
+    container.appendChild(canvas);
+
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      setWebglLost(true);
+    };
+    const onContextRestored = () => {
+      setWebglLost(false);
+    };
+    canvas.addEventListener('webglcontextlost', onContextLost);
+    canvas.addEventListener('webglcontextrestored', onContextRestored);
+
+    const initialTheme = computeDayNightTheme(
+      worldRef.current.clockMinutes,
+      worldRef.current.weather
+    );
+    const scene = new THREE.Scene();
+    scene.background = null;
+    scene.fog = new THREE.FogExp2(initialTheme.fogHex, 0.0078);
+
+    // Mandatory studio environment map for metallic cars & neon glass
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    scene.environment = envTex;
+    pmrem.dispose();
+
+    const camera = new THREE.PerspectiveCamera(56, 1, 0.3, 420);
+    const initX = playerRef.current.x / SCALE;
+    const initZ = playerRef.current.y / SCALE;
+    camera.position.set(initX + 12, 9.5, initZ + 12);
+    camera.lookAt(initX, 1.5, initZ);
+
+    // Balanced 3-Point Warm/Cool Vice City Night Lighting
+    const hemiLight = new THREE.HemisphereLight(0x6366f1, 0x1e1b4b, 0.95);
+    scene.add(hemiLight);
+
+    const moonKey = new THREE.DirectionalLight(0xe0e7ff, 1.35);
+    moonKey.position.set(130, 95, 65);
+    moonKey.castShadow = !isSoftwareGl;
+    if (!isSoftwareGl) {
+      moonKey.shadow.mapSize.set(1024, 1024);
+      moonKey.shadow.camera.near = 20;
+      moonKey.shadow.camera.far = 260;
+      moonKey.shadow.camera.left = -95;
+      moonKey.shadow.camera.right = 95;
+      moonKey.shadow.camera.top = 95;
+      moonKey.shadow.camera.bottom = -95;
+      moonKey.shadow.bias = -0.0005;
+      moonKey.shadow.normalBias = 0.04;
+    }
+    scene.add(moonKey);
+
+    const neonRimLight = new THREE.DirectionalLight(0xf43f8e, 0.55);
+    neonRimLight.position.set(-80, 45, 160);
+    scene.add(neonRimLight);
+
+    // Dynamic landmark point lights (limited count for fast shaders)
+    const bankStrobeLight = new THREE.PointLight(0xef4444, 0, 45, 1.5);
+    bankStrobeLight.position.set(26, 7.5, 22);
+    scene.add(bankStrobeLight);
+
+    const cafeGlow = new THREE.PointLight(0xf59e0b, 14, 34, 1.6);
+    cafeGlow.position.set(152.5, 5.5, 73.5);
+    scene.add(cafeGlow);
+
+    const garageGlow = new THREE.PointLight(0x22d3ee, 14, 34, 1.6);
+    garageGlow.position.set(45.5, 5.5, 108.5);
+    scene.add(garageGlow);
+
+    const maxAniso = renderer.capabilities.getMaxAnisotropy();
+    const shadowTex = createContactShadowTexture();
+
+    // ==================== GROUND, ROADS & EXPANSIVE OCEAN ====================
+    // Infinite-feeling coastal ocean extending far into horizon fog (no floating box!)
+    const oceanMat = new THREE.MeshStandardMaterial({
+      color: 0x061326,
+      roughness: 0.16,
+      metalness: 0.65,
+    });
+    const oceanMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(1400, 1400),
+      oceanMat
+    );
+    oceanMesh.rotation.x = -Math.PI / 2;
+    oceanMesh.position.set(WORLD_WIDTH / (2 * SCALE), -0.45, WORLD_HEIGHT / (2 * SCALE));
+    scene.add(oceanMesh);
+
+    // City landmass sidewalk slab
+    const sidewalkMesh = new THREE.Mesh(
+      new THREE.BoxGeometry(WORLD_WIDTH / SCALE, 0.6, WATER_RECT.y / SCALE),
+      new THREE.MeshStandardMaterial({
+        color: 0x171428,
+        roughness: 0.85,
+        metalness: 0.08,
+      })
+    );
+    sidewalkMesh.position.set(
+      WORLD_WIDTH / (2 * SCALE),
+      -0.3,
+      WATER_RECT.y / (2 * SCALE)
+    );
+    sidewalkMesh.receiveShadow = true;
+    scene.add(sidewalkMesh);
+
+    // Harbor Pier 9 Wooden Deck extending into the ocean
+    const pierMesh = new THREE.Mesh(
+      new THREE.BoxGeometry(PIER_RECT.w / SCALE, 0.5, PIER_RECT.h / SCALE),
+      new THREE.MeshStandardMaterial({
+        color: 0x2a233d,
+        roughness: 0.88,
+        metalness: 0.05,
+      })
+    );
+    pierMesh.position.set(
+      (PIER_RECT.x + PIER_RECT.w / 2) / SCALE,
+      -0.24,
+      (PIER_RECT.y + PIER_RECT.h / 2) / SCALE
+    );
+    pierMesh.receiveShadow = true;
+    scene.add(pierMesh);
+
+    // Asphalt Road Strips (elevated +0.03 above sidewalk to prevent Z-fighting)
+    const roadMat = new THREE.MeshStandardMaterial({
+      color: 0x0c0f1d,
+      roughness: 0.25,
+      metalness: 0.35,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+    for (const r of ROAD_RECTS) {
+      const roadMesh = new THREE.Mesh(
+        new THREE.PlaneGeometry(r.w / SCALE, r.h / SCALE),
+        roadMat
+      );
+      roadMesh.rotation.x = -Math.PI / 2;
+      roadMesh.position.set(
+        (r.x + r.w / 2) / SCALE,
+        0.025,
+        (r.y + r.h / 2) / SCALE
+      );
+      roadMesh.receiveShadow = true;
+      scene.add(roadMesh);
+    }
+
+    // Glowing Amber Road Center Dash Lines
+    const dashMat = new THREE.MeshBasicMaterial({ color: 0xf59e0b });
+    const hDashGeo = new THREE.PlaneGeometry(2.2, 0.22);
+    hDashGeo.rotateX(-Math.PI / 2);
+    for (const roadY of [32.5, 87.0]) {
+      for (let x = 4; x < WORLD_WIDTH / SCALE - 4; x += 5) {
+        const dash = new THREE.Mesh(hDashGeo, dashMat);
+        dash.position.set(x, 0.04, roadY);
+        scene.add(dash);
+      }
+    }
+    const vDashGeo = new THREE.PlaneGeometry(0.22, 2.2);
+    vDashGeo.rotateX(-Math.PI / 2);
+    for (const roadX of [58.5, 121.0, 184.0]) {
+      for (let z = 4; z < WATER_RECT.y / SCALE - 4; z += 5) {
+        const dash = new THREE.Mesh(vDashGeo, dashMat);
+        dash.position.set(roadX, 0.04, z);
+        scene.add(dash);
+      }
+    }
+
+    // ==================== 3D BUILDINGS, PALMS & LAMPS ====================
+    const winTexCyan = createWindowTexture('#22D3EE', maxAniso);
+    const winTexPink = createWindowTexture('#F43F8E', maxAniso);
+    const winTexAmber = createWindowTexture('#F59E0B', maxAniso);
+
+    for (const b of BUILDINGS) {
+      const tex =
+        b.neonColor === '#F59E0B'
+          ? winTexAmber
+          : b.neonColor === '#22D3EE' || b.neonColor === '#38BDF8'
+            ? winTexCyan
+            : winTexPink;
+      const bGroup = createBuilding3D(b, SCALE, tex, maxAniso);
+      scene.add(bGroup);
+    }
+
+    // Distant Perimeter Skyline Silhouette Towers (prevents harsh empty horizon)
+    const silhouetteMat = new THREE.MeshStandardMaterial({
+      color: 0x0e0b1f,
+      roughness: 0.9,
+      metalness: 0.1,
+    });
+    for (let i = 0; i < 20; i++) {
+      const angle = (i / 20) * Math.PI * 1.15 - Math.PI * 1.08;
+      const dist = 165 + (i % 3) * 24;
+      const h = 24 + (i % 5) * 14;
+      const tower = new THREE.Mesh(
+        new THREE.BoxGeometry(16 + (i % 4) * 5, h, 16 + (i % 3) * 4),
+        silhouetteMat
+      );
+      tower.position.set(
+        WORLD_WIDTH / (2 * SCALE) + Math.cos(angle) * dist,
+        h / 2 - 1,
+        WORLD_HEIGHT / (2 * SCALE) + Math.sin(angle) * dist - 20
+      );
+      scene.add(tower);
+    }
+
+    // 3D Swaying Palm Trees
+    const palmGroups: Array<{ group: THREE.Group; phase: number }> = [];
+    for (const pt of PALM_TREES) {
+      const palm = createPalmTree3D();
+      palm.position.set(pt.x / SCALE, 0, pt.y / SCALE);
+      palm.rotation.y = pt.phase * 2.1;
+      const s = 0.88 + (pt.radius - 21) * 0.08;
+      palm.scale.setScalar(s);
+      scene.add(palm);
+      palmGroups.push({ group: palm, phase: pt.phase });
+    }
+
+    // 3D Street Lamps
+    for (const sl of STREET_LIGHTS) {
+      const lamp = createStreetLamp3D(sl.color);
+      lamp.position.set(sl.x / SCALE, 0, sl.y / SCALE);
+      scene.add(lamp);
+    }
+
+    // 3D Police Checkpoint Barricades (toggled dynamically by cityEvent)
+    const checkpointGroup = new THREE.Group();
+    const barBaseMat = new THREE.MeshStandardMaterial({
+      color: 0x1e293b,
+      roughness: 0.6,
+    });
+    const barHazardMat = new THREE.MeshStandardMaterial({
+      color: 0xf59e0b,
+      emissive: 0xf59e0b,
+      emissiveIntensity: 1.6,
+    });
+    for (const bar of CHECKPOINT_BARRICADES) {
+      const g = new THREE.Group();
+      const body = new THREE.Mesh(
+        new THREE.BoxGeometry(bar.w / SCALE, 1.15, bar.h / SCALE),
+        barBaseMat
+      );
+      body.position.y = 0.58;
+      const topBar = new THREE.Mesh(
+        new THREE.BoxGeometry(bar.w / SCALE, 0.25, bar.h / SCALE + 0.08),
+        barHazardMat
+      );
+      topBar.position.y = 1.05;
+      g.add(body, topBar);
+      g.position.set(
+        (bar.x + bar.w / 2) / SCALE,
+        0,
+        (bar.y + bar.h / 2) / SCALE
+      );
+      checkpointGroup.add(g);
+    }
+    scene.add(checkpointGroup);
+
+    // ==================== 3D PLAYABLE CHARACTER & 3 NPCs ====================
+    const playerRig = createCharacterModel('player', shadowTex);
+    playerRig.group.position.set(initX, 0, initZ);
+    scene.add(playerRig.group);
+
+    const npcRigs: Record<NpcId, CharacterRig> = {
+      marco: createCharacterModel('marco', shadowTex),
+      elena: createCharacterModel('elena', shadowTex),
+      marcus: createCharacterModel('marcus', shadowTex),
+    };
+    for (const id of NPC_ORDER) {
+      const spot = NPC_PLACEMENTS[id];
+      npcRigs[id].group.position.set(spot.x / SCALE, 0, spot.y / SCALE);
+      npcRigs[id].group.rotation.y = Math.atan2(
+        Math.cos(spot.facing),
+        Math.sin(spot.facing)
+      );
+      scene.add(npcRigs[id].group);
+    }
+
+    // Click-to-Walk 3D Waypoint Ring
+    const waypointMesh = new THREE.Mesh(
+      new THREE.RingGeometry(0.45, 0.72, 24),
+      new THREE.MeshBasicMaterial({
+        color: 0x22d3ee,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.85,
+        depthWrite: false,
+      })
+    );
+    waypointMesh.rotation.x = -Math.PI / 2;
+    waypointMesh.position.y = 0.06;
+    waypointMesh.visible = false;
+    scene.add(waypointMesh);
+
+    // ==================== DRIVABLE 3D CARS & TRAFFIC ====================
+    const drivableRigs = new Map<string, VehicleRig>();
+    for (const v of vehiclesRef.current) {
+      const rig = createVehicleModel({
+        bodyHex: v.bodyColor,
+        accentHex: v.stripeColor,
+        isSports: true,
+        shadowTex,
+      });
+      rig.group.position.set(v.x / SCALE, 0, v.y / SCALE);
+      rig.group.rotation.y = Math.atan2(Math.cos(v.angle), Math.sin(v.angle));
+      scene.add(rig.group);
+      drivableRigs.set(v.id, rig);
+    }
+
+    const trafficDefs = [
+      { x: 200, y: 285, vx: 115, vy: 0, angle: 0, color: '#38BDF8', isPolice: false },
+      { x: 1650, y: 365, vx: -125, vy: 0, angle: Math.PI, color: '#F472B6', isPolice: false },
+      { x: 450, y: 830, vx: 135, vy: 0, angle: 0, color: '#F59E0B', isPolice: false },
+      { x: 1920, y: 915, vx: -110, vy: 0, angle: Math.PI, color: '#818CF8', isPolice: false },
+      { x: 1165, y: 120, vx: 0, vy: 125, angle: Math.PI / 2, color: '#0F172A', isPolice: true },
+      { x: 625, y: 1050, vx: 0, vy: -120, angle: -Math.PI / 2, color: '#0F172A', isPolice: true },
+    ];
+    const trafficList: AmbientTraffic[] = trafficDefs.map((d) => {
+      const rig = createVehicleModel({
+        bodyHex: d.color,
+        accentHex: d.isPolice ? '#38BDF8' : '#E2E8F0',
+        isPolice: d.isPolice,
+        shadowTex,
+      });
+      rig.group.position.set(d.x / SCALE, 0, d.y / SCALE);
+      rig.group.rotation.y = Math.atan2(Math.cos(d.angle), Math.sin(d.angle));
+      scene.add(rig.group);
+      return { ...d, rig };
+    });
+
+    // 3D Police Helicopter for Downtown Bank Heist
+    const chopper = createPoliceChopper3D();
+    chopper.group.position.set(58, 28, 48);
+    scene.add(chopper.group);
+
+    // 3D Harbor Pier 9 Getaway Speedboat & Sting Beacon
+    const getawayBoat = createGetawayBoat3D();
+    getawayBoat.group.position.set(
+      PIER9_INTERCEPT_POS.x / SCALE,
+      -0.35,
+      (PIER9_INTERCEPT_POS.y + 42) / SCALE
+    );
+    getawayBoat.group.rotation.y = Math.PI * 0.15;
+    getawayBoat.group.visible = false;
+    scene.add(getawayBoat.group);
+
+    // 3D Dynamic Side-Quest Beacon
+    const questBeacon = createQuestBeacon3D();
+    questBeacon.group.visible = false;
+    scene.add(questBeacon.group);
+
+    // 3D Falling Neon Rain Streaks around camera
+    const RAIN_COUNT = 420;
+    const rainPositions = new Float32Array(RAIN_COUNT * 2 * 3);
+    for (let i = 0; i < RAIN_COUNT; i++) {
+      const rx = (Math.random() - 0.5) * 70;
+      const ry = Math.random() * 28;
+      const rz = (Math.random() - 0.5) * 70;
+      rainPositions[i * 6] = rx;
+      rainPositions[i * 6 + 1] = ry;
+      rainPositions[i * 6 + 2] = rz;
+      rainPositions[i * 6 + 3] = rx - 0.25;
+      rainPositions[i * 6 + 4] = ry - 1.45;
+      rainPositions[i * 6 + 5] = rz;
+    }
+    const rainGeo = new THREE.BufferGeometry();
+    rainGeo.setAttribute('position', new THREE.BufferAttribute(rainPositions, 3));
+    const rainLines = new THREE.LineSegments(
+      rainGeo,
+      new THREE.LineBasicMaterial({
+        color: 0xa5f3fc,
+        transparent: true,
+        opacity: 0.42,
+      })
+    );
+    scene.add(rainLines);
+
+    // Pre-warm shaders on GPU
+    if (!isSoftwareGl) {
+      renderer.compile(scene, camera);
+    }
+
+    // ==================== POINTER INTERACTION (RAYCAST + ORBIT) ====================
+    const raycaster = new THREE.Raycaster();
+    let pointerDownPos = { x: 0, y: 0 };
+
+    const onPointerDown = (e: PointerEvent) => {
+      pointerDownPos = { x: e.clientX, y: e.clientY };
+      if (e.button === 2 || e.altKey) {
+        cameraCtrlRef.current.dragging = true;
+        cameraCtrlRef.current.lastMouseX = e.clientX;
+      }
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (!cameraCtrlRef.current.dragging) return;
+      const dx = e.clientX - cameraCtrlRef.current.lastMouseX;
+      cameraCtrlRef.current.lastMouseX = e.clientX;
+      cameraCtrlRef.current.yawOffset -= dx * 0.007;
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      if (cameraCtrlRef.current.dragging) {
+        cameraCtrlRef.current.dragging = false;
+        return;
+      }
+      if (e.button !== 0) return;
+      const moved = Math.hypot(
+        e.clientX - pointerDownPos.x,
+        e.clientY - pointerDownPos.y
+      );
+      if (moved > 8) return;
+
+      const rect = canvas.getBoundingClientRect();
+      _rayMouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      _rayMouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(_rayMouse, camera);
+
+      if (raycaster.ray.intersectPlane(_groundPlane, _rayHit)) {
+        const wx = _rayHit.x * SCALE;
+        const wy = _rayHit.z * SCALE;
+
+        // Check if clicked near an NPC in 3D space
+        for (const id of NPC_ORDER) {
+          const agent = npcAgentsRef.current[id];
+          if (Math.hypot(wx - agent.x, wy - agent.y) < 46) {
+            if (
+              Math.hypot(
+                playerRef.current.x - agent.x,
+                playerRef.current.y - agent.y
+              ) < 130
+            ) {
+              onTalkRef.current(id);
+              return;
+            }
+            waypointRef.current = { x: agent.x + 28, y: agent.y + 28 };
+            return;
+          }
+        }
+
+        if (!playerRef.current.inVehicleId) {
+          waypointRef.current = { x: wx, y: wy };
+        }
+      }
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      cameraCtrlRef.current.distance = THREE.MathUtils.clamp(
+        cameraCtrlRef.current.distance + e.deltaY * 0.012,
+        8.5,
+        28
+      );
+    };
+
+    const onContextMenu = (e: MouseEvent) => e.preventDefault();
+
+    canvas.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    canvas.addEventListener('contextmenu', onContextMenu);
+
+    // ResizeObserver for crisp viewport sizing
+    const handleResize = () => {
+      const rect = container.getBoundingClientRect();
+      const w = Math.max(200, Math.floor(rect.width));
+      const h = Math.max(200, Math.floor(rect.height));
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h, false);
+    };
+    handleResize();
+    const ro = new ResizeObserver(handleResize);
+    ro.observe(container);
+
+    // ==================== MAIN ANIMATION LOOP ====================
+    const clock = new THREE.Clock();
+    let frameId = 0;
+    let disposed = false;
+    let hudTimer = 0;
+    let lastNearbyNpcId: NpcId | null = null;
+
+    function afterDraw(cb: () => void) {
+      const gl = renderer.getContext() as WebGL2RenderingContext;
+      const sync = gl.fenceSync?.(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
+      const poll = () => {
+        if (disposed) {
+          if (sync) gl.deleteSync(sync);
+          return;
+        }
+        const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+        if (state === gl.UNSIGNALED) {
+          frameId = window.setTimeout(poll, 5);
+        } else {
+          if (sync) gl.deleteSync(sync);
+          frameId = window.setTimeout(cb, 80);
+        }
+      };
+      frameId = window.setTimeout(poll, 5);
+    }
+
+    function tick() {
+      if (disposed) return;
+      const dt = Math.min(0.05, clock.getDelta());
+      const elapsed = clock.getElapsedTime();
+
+      const wState = worldRef.current;
+      const isRain = wState.weather === 'Heavy Neon Rain';
+      const isHeat = wState.weather === 'Heatwave';
+      const isHeist = wState.cityEvent === 'Downtown Bank Heist in Progress';
+      const isCheckpoint = wState.cityEvent === 'Police Checkpoint Lockdown';
+
+      // Dynamic Day/Night (Neon Sunset <-> Deep Midnight) & Weather Lighting
+      const dayNight = computeDayNightTheme(wState.clockMinutes, wState.weather);
+      const blendRate = Math.min(1, dt * 2.6);
+
+      _targetFogColor.setHex(dayNight.fogHex);
+      if (scene.fog instanceof THREE.FogExp2) {
+        scene.fog.color.lerp(_targetFogColor, blendRate);
+        const baseFogDensity = isRain ? 0.0082 : isHeat ? 0.0072 : 0.0052;
+        scene.fog.density = THREE.MathUtils.damp(
+          scene.fog.density,
+          baseFogDensity * dayNight.fogDensityMult,
+          2.6,
+          dt
+        );
+      }
+
+      _targetHemiSky.setHex(dayNight.hemiSkyHex);
+      _targetHemiGround.setHex(dayNight.hemiGroundHex);
+      hemiLight.color.lerp(_targetHemiSky, blendRate);
+      hemiLight.groundColor.lerp(_targetHemiGround, blendRate);
+      hemiLight.intensity = THREE.MathUtils.damp(
+        hemiLight.intensity,
+        dayNight.hemiIntensity,
+        2.6,
+        dt
+      );
+
+      _targetKeyColor.setHex(dayNight.keyLightHex);
+      moonKey.color.lerp(_targetKeyColor, blendRate);
+      moonKey.intensity = THREE.MathUtils.damp(
+        moonKey.intensity,
+        dayNight.keyLightIntensity,
+        2.6,
+        dt
+      );
+      moonKey.position.x = THREE.MathUtils.damp(
+        moonKey.position.x,
+        dayNight.keyLightPos[0],
+        2.2,
+        dt
+      );
+      moonKey.position.y = THREE.MathUtils.damp(
+        moonKey.position.y,
+        dayNight.keyLightPos[1],
+        2.2,
+        dt
+      );
+      moonKey.position.z = THREE.MathUtils.damp(
+        moonKey.position.z,
+        dayNight.keyLightPos[2],
+        2.2,
+        dt
+      );
+
+      _targetRimColor.setHex(dayNight.rimLightHex);
+      neonRimLight.color.lerp(_targetRimColor, blendRate);
+      neonRimLight.intensity = THREE.MathUtils.damp(
+        neonRimLight.intensity,
+        dayNight.rimLightIntensity,
+        2.6,
+        dt
+      );
+
+      _targetOceanColor.setHex(dayNight.oceanHex);
+      oceanMat.color.lerp(_targetOceanColor, blendRate);
+
+      cafeGlow.intensity = THREE.MathUtils.damp(
+        cafeGlow.intensity,
+        14 * dayNight.neonGlowMult,
+        2.6,
+        dt
+      );
+      garageGlow.intensity = THREE.MathUtils.damp(
+        garageGlow.intensity,
+        14 * dayNight.neonGlowMult,
+        2.6,
+        dt
+      );
+
+      renderer.toneMappingExposure = THREE.MathUtils.damp(
+        renderer.toneMappingExposure,
+        dayNight.exposure,
+        2.6,
+        dt
+      );
+
+      roadMat.roughness = THREE.MathUtils.damp(
+        roadMat.roughness,
+        isRain ? 0.14 : 0.65,
+        3,
+        dt
+      );
+
+      checkpointGroup.visible = isCheckpoint;
+
+      const effects = worldEffectsRef.current;
+      const nowMs = Date.now();
+      const espressoActive = effects.espressoBoostUntil > nowMs;
+
+      // Update Harbor Pier 9 Getaway Boat & Sting Beacon
+      const showStingBoat = effects.pier9StingActive && !effects.pier9Arrested;
+      getawayBoat.group.visible = showStingBoat;
+      if (showStingBoat) {
+        getawayBoat.boatHull.position.y = Math.sin(elapsed * 2.5) * 0.14;
+        getawayBoat.boatHull.rotation.z = Math.sin(elapsed * 1.9) * 0.045;
+        const bPulse = 1 + Math.sin(elapsed * 5.5) * 0.16;
+        getawayBoat.beaconRing.scale.set(bPulse, bPulse, 1);
+      }
+
+      // Bank Heist Emergency Strobes & Helicopter (locks onto Pier 9 during Sting!)
+      chopper.group.visible = isHeist || showStingBoat;
+      if (isHeist || showStingBoat) {
+        const flashRed = Math.floor(elapsed * 8) % 2 === 0;
+        bankStrobeLight.color.setHex(flashRed ? 0xef4444 : 0x3b82f6);
+        bankStrobeLight.intensity = 28;
+
+        const orbitCenterX = showStingBoat ? PIER9_INTERCEPT_POS.x / SCALE : 62;
+        const orbitCenterZ = showStingBoat ? PIER9_INTERCEPT_POS.y / SCALE : 54;
+        const orbitRadius = showStingBoat ? 18 : 38;
+        const cx = orbitCenterX + Math.cos(elapsed * 0.45) * orbitRadius;
+        const cz = orbitCenterZ + Math.sin(elapsed * 0.38) * (orbitRadius * 0.75);
+        const nextCx = orbitCenterX + Math.cos((elapsed + 0.1) * 0.45) * orbitRadius;
+        const nextCz = orbitCenterZ + Math.sin((elapsed + 0.1) * 0.38) * (orbitRadius * 0.75);
+        chopper.group.position.set(cx, 27 + Math.sin(elapsed * 2) * 0.6, cz);
+        chopper.group.rotation.y = Math.atan2(nextCx - cx, nextCz - cz);
+        chopper.rotor.rotation.y += dt * 26;
+        chopper.beam.rotation.x = Math.sin(elapsed * 1.1) * 0.22;
+      } else {
+        bankStrobeLight.intensity = 0;
+      }
+
+      // Update Marco's Tuned Turbo Banshee glow visuals
+      const bansheeRig = drivableRigs.get('banshee');
+      if (bansheeRig) {
+        bansheeRig.underglowMat.color.setHex(
+          effects.bansheeTuned ? 0x00ffff : 0x22d3ee
+        );
+        bansheeRig.underglowMat.emissive.setHex(
+          effects.bansheeTuned ? 0x00ffff : 0x22d3ee
+        );
+        bansheeRig.underglowMat.emissiveIntensity = effects.bansheeTuned
+          ? 2.8 + Math.sin(elapsed * 8) * 0.6
+          : 1.4;
+      }
+
+      // Keyboard Camera Orbit Q / R
+      const keys = keysRef.current;
+      if (keys.has('q')) cameraCtrlRef.current.yawOffset += dt * 1.8;
+      if (keys.has('r')) cameraCtrlRef.current.yawOffset -= dt * 1.8;
+
+      const dpad = dpadRef.current;
+      const up = keys.has('w') || keys.has('arrowup') || dpad.up;
+      const down = keys.has('s') || keys.has('arrowdown') || dpad.down;
+      const left = keys.has('a') || keys.has('arrowleft') || dpad.left;
+      const right = keys.has('d') || keys.has('arrowright') || dpad.right;
+      const boost = keys.has('shift');
+
+      const p = playerRef.current;
+
+      // 1. Update Player or Driven 3D Vehicle
+      if (p.inVehicleId) {
+        playerRig.group.visible = false;
+        const car = vehiclesRef.current.find((v) => v.id === p.inVehicleId);
+        if (car) {
+          const isTunedBanshee = car.id === 'banshee' && effects.bansheeTuned;
+          const speedBonus = isTunedBanshee ? 1.35 : 1;
+          const accel = (boost ? 580 : 410) * speedBonus;
+          const topSpeed = (boost ? car.maxSpeed * 1.25 : car.maxSpeed) * speedBonus;
+          if (up) {
+            car.speed = Math.min(topSpeed, car.speed + accel * dt);
+          } else if (down) {
+            car.speed = Math.max(-160, car.speed - 480 * dt);
+          } else {
+            car.speed *= Math.pow(0.18, dt);
+            if (Math.abs(car.speed) < 5) car.speed = 0;
+          }
+
+          if (Math.abs(car.speed) > 12) {
+            const steerDir = car.speed >= 0 ? 1 : -1;
+            const turnRate = 2.6 * Math.min(1, Math.abs(car.speed) / 140);
+            if (left) car.angle -= turnRate * steerDir * dt;
+            if (right) car.angle += turnRate * steerDir * dt;
+          }
+
+          const nx = car.x + Math.cos(car.angle) * car.speed * dt;
+          const ny = car.y + Math.sin(car.angle) * car.speed * dt;
+          const preImpactSpeed = Math.abs(car.speed);
+          let crashed = false;
+
+          if (!isPositionBlocked(nx, car.y, 20, isCheckpoint, false)) {
+            car.x = nx;
+          } else {
+            if (preImpactSpeed > 95) crashed = true;
+            car.speed *= -0.25;
+          }
+          if (!isPositionBlocked(car.x, ny, 20, isCheckpoint, false)) {
+            car.y = ny;
+          } else {
+            if (preImpactSpeed > 95) crashed = true;
+            car.speed *= -0.25;
+          }
+
+          // Spatial Awareness: Detect crashes or high-speed flybys near any NPC!
+          const obsNow = Date.now();
+          for (const id of NPC_ORDER) {
+            const agent = npcAgentsRef.current[id];
+            const npcDist = Math.hypot(agent.x - car.x, agent.y - car.y);
+            if (crashed && npcDist < 210) {
+              const cdKey = `crash-${id}`;
+              if (obsNow - (spatialCooldownRef.current[cdKey] ?? 0) > 15000) {
+                spatialCooldownRef.current[cdKey] = obsNow;
+                agent.barkText =
+                  id === 'marco'
+                    ? 'Arey! Watch the bodywork near my garage!'
+                    : id === 'elena'
+                      ? 'Whoa! You almost smashed my café window!'
+                      : 'Reckless driving right in front of an officer!';
+                agent.barkUntil = obsNow + 5500;
+                agent.lastBarkAt = obsNow;
+                onSpatialObsRef.current?.({
+                  type: 'crash',
+                  npcId: id,
+                  summary: `Player crashed the ${car.name} loudly right outside ${NPC_PROFILES[id].location}.`,
+                });
+              }
+            } else if (Math.abs(car.speed) > 175 && npcDist < 175) {
+              const cdKey = `speed-${id}`;
+              if (obsNow - (spatialCooldownRef.current[cdKey] ?? 0) > 16000) {
+                spatialCooldownRef.current[cdKey] = obsNow;
+                agent.barkText =
+                  id === 'marco'
+                    ? 'Whoa—easy on the turbo through the docks!'
+                    : id === 'elena'
+                      ? 'Slow down! That road is slick!'
+                      : 'Speeding past my overlook—you running from someone?';
+                agent.barkUntil = obsNow + 5000;
+                agent.lastBarkAt = obsNow;
+                onSpatialObsRef.current?.({
+                  type: 'speeding',
+                  npcId: id,
+                  summary: `Player tore past ${NPC_PROFILES[id].location} at high speed in a ${car.name}.`,
+                });
+              }
+            } else if (Math.abs(car.speed) < 20 && npcDist < 130) {
+              const cdKey = `arrive-${id}-${car.id}`;
+              if (obsNow - (spatialCooldownRef.current[cdKey] ?? 0) > 45000) {
+                spatialCooldownRef.current[cdKey] = obsNow;
+                onSpatialObsRef.current?.({
+                  type: 'vehicle_arrival',
+                  npcId: id,
+                  summary: `Player pulled up to ${NPC_PROFILES[id].location} driving a ${car.name}.`,
+                });
+              }
+            }
+          }
+
+          p.x = car.x;
+          p.y = car.y;
+          p.angle = car.angle;
+
+          const rig = drivableRigs.get(car.id);
+          if (rig) {
+            rig.group.position.set(car.x / SCALE, 0, car.y / SCALE);
+            rig.group.rotation.y = Math.atan2(
+              Math.cos(car.angle),
+              Math.sin(car.angle)
+            );
+            for (const wheel of rig.wheels) {
+              wheel.rotation.x += (car.speed / SCALE) * dt * 2.2;
+            }
+          }
+        }
+      } else {
+        playerRig.group.visible = true;
+        if (playerRig.ringMesh) {
+          (playerRig.ringMesh.material as THREE.MeshBasicMaterial).color.setHex(
+            espressoActive ? 0xf59e0b : 0x22d3ee
+          );
+        }
+
+        // Camera-relative movement on foot!
+        const camForwardX = Math.sin(cameraCtrlRef.current.yawOffset);
+        const camForwardZ = Math.cos(cameraCtrlRef.current.yawOffset);
+        const camRightX = Math.cos(cameraCtrlRef.current.yawOffset);
+        const camRightZ = -Math.sin(cameraCtrlRef.current.yawOffset);
+
+        let vx = 0;
+        let vy = 0;
+        if (up) {
+          vx -= camForwardX;
+          vy -= camForwardZ;
+        }
+        if (down) {
+          vx += camForwardX;
+          vy += camForwardZ;
+        }
+        if (right) {
+          vx += camRightX;
+          vy += camRightZ;
+        }
+        if (left) {
+          vx -= camRightX;
+          vy -= camRightZ;
+        }
+
+        if (vx === 0 && vy === 0 && waypointRef.current) {
+          const dx = waypointRef.current.x - p.x;
+          const dy = waypointRef.current.y - p.y;
+          const dist = Math.hypot(dx, dy);
+          if (dist > 10) {
+            vx = dx / dist;
+            vy = dy / dist;
+          } else {
+            waypointRef.current = null;
+          }
+        }
+
+        const mag = Math.hypot(vx, vy);
+        if (mag > 0.01) {
+          const espressoMult = espressoActive ? 1.45 : 1;
+          const moveSpeed = (boost ? 265 : 185) * espressoMult;
+          const dx = (vx / mag) * moveSpeed * dt;
+          const dy = (vy / mag) * moveSpeed * dt;
+
+          if (!isPositionBlocked(p.x + dx, p.y, 13, isCheckpoint, true)) {
+            p.x += dx;
+          }
+          if (!isPositionBlocked(p.x, p.y + dy, 13, isCheckpoint, true)) {
+            p.y += dy;
+          }
+          p.angle = Math.atan2(vy, vx);
+          p.walkCycle += dt * (boost || espressoActive ? 13.5 : 9.5);
+
+          // Articulated 3D Walk Stride
+          const swing = Math.sin(p.walkCycle) * 0.65;
+          playerRig.leftLeg.rotation.x = swing;
+          playerRig.rightLeg.rotation.x = -swing;
+          playerRig.leftArm.rotation.x = -swing * 0.75;
+          playerRig.rightArm.rotation.x = swing * 0.75;
+          playerRig.torso.position.y = 0.84 + Math.abs(Math.cos(p.walkCycle)) * 0.06;
+        } else {
+          // Smooth return to idle breathing stance
+          playerRig.leftLeg.rotation.x = THREE.MathUtils.damp(playerRig.leftLeg.rotation.x, 0, 10, dt);
+          playerRig.rightLeg.rotation.x = THREE.MathUtils.damp(playerRig.rightLeg.rotation.x, 0, 10, dt);
+          playerRig.leftArm.rotation.x = THREE.MathUtils.damp(playerRig.leftArm.rotation.x, 0, 10, dt);
+          playerRig.rightArm.rotation.x = THREE.MathUtils.damp(playerRig.rightArm.rotation.x, 0, 10, dt);
+          playerRig.torso.position.y = 0.84 + Math.sin(elapsed * 2.4) * 0.025;
+        }
+
+        playerRig.group.position.set(p.x / SCALE, 0, p.y / SCALE);
+        const targetRotY = Math.atan2(Math.cos(p.angle), Math.sin(p.angle));
+        let diff = targetRotY - playerRig.group.rotation.y;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        playerRig.group.rotation.y += diff * Math.min(1, dt * 12);
+      }
+
+      // Waypoint ring pulse
+      if (waypointRef.current && !p.inVehicleId) {
+        waypointMesh.visible = true;
+        waypointMesh.position.set(
+          waypointRef.current.x / SCALE,
+          0.06,
+          waypointRef.current.y / SCALE
+        );
+        const pulse = 1 + Math.sin(elapsed * 7) * 0.16;
+        waypointMesh.scale.set(pulse, pulse, 1);
+      } else {
+        waypointMesh.visible = false;
+      }
+
+      // 2. Animate 3D NPCs: Autonomous City Routines + Weather/Lockdown Reactions + Emotion Body Language
+      const currentCarName = p.inVehicleId
+        ? vehiclesRef.current.find((v) => v.id === p.inVehicleId)?.name ?? null
+        : null;
+
+      for (const id of NPC_ORDER) {
+        const agent = npcAgentsRef.current[id];
+        const rig = npcRigs[id];
+        const rt = npcsRef.current[id];
+        const emotion = rt.emotion;
+        const route = NPC_PATROL_ROUTES[id];
+        const dist = Math.hypot(agent.x - p.x, agent.y - p.y);
+        const playerClose = dist < 145;
+
+        // Trigger occasional contextual ambient bark when player walks/drives up
+        if (
+          dist < 120 &&
+          nowMs - agent.lastBarkAt > 14000 &&
+          !(speechBubblesRef.current[id] && speechBubblesRef.current[id]!.expiresAt > nowMs)
+        ) {
+          agent.barkText = getAmbientBark(
+            id,
+            emotion,
+            wState.weather,
+            wState.cityEvent,
+            currentCarName,
+            showStingBoat
+          );
+          agent.barkUntil = nowMs + 5500;
+          agent.lastBarkAt = nowMs;
+        }
+
+        // Autonomous movement target: shelter in Heavy Neon Rain / Lockdown, else landmark patrol
+        let isMoving = false;
+        if (!playerClose) {
+          const targetPt =
+            isRain || (isCheckpoint && id !== 'marcus')
+              ? route.shelter
+              : route.patrol[agent.waypointIdx % route.patrol.length];
+          const dx = targetPt.x - agent.x;
+          const dy = targetPt.y - agent.y;
+          const dTarget = Math.hypot(dx, dy);
+
+          if (dTarget > 5) {
+            isMoving = true;
+            const npcSpeed = emotion === 'Panicked' ? 58 : isRain ? 44 : 30;
+            const step = Math.min(dTarget, npcSpeed * dt);
+            agent.x += (dx / dTarget) * step;
+            agent.y += (dy / dTarget) * step;
+            agent.walkCycle += dt * (emotion === 'Panicked' ? 9 : 5.5);
+
+            const moveYaw = Math.atan2(dx, dy);
+            let dRot = moveYaw - rig.group.rotation.y;
+            while (dRot > Math.PI) dRot -= Math.PI * 2;
+            while (dRot < -Math.PI) dRot += Math.PI * 2;
+            rig.group.rotation.y += dRot * Math.min(1, dt * 6);
+          } else if (!isRain && !(isCheckpoint && id !== 'marcus')) {
+            agent.waitTimer -= dt;
+            if (agent.waitTimer <= 0) {
+              agent.waypointIdx = (agent.waypointIdx + 1) % route.patrol.length;
+              agent.waitTimer = 3.2 + (id === 'marco' ? 1.5 : id === 'elena' ? 1.0 : 0.6);
+            }
+          }
+        } else {
+          // Turn body smoothly to face nearby player
+          const lookAngle = Math.atan2(p.x - agent.x, p.y - agent.y);
+          let dRot = lookAngle - rig.group.rotation.y;
+          while (dRot > Math.PI) dRot -= Math.PI * 2;
+          while (dRot < -Math.PI) dRot += Math.PI * 2;
+          rig.group.rotation.y += dRot * Math.min(1, dt * 6.5);
+        }
+
+        rig.group.position.set(agent.x / SCALE, 0, agent.y / SCALE);
+
+        // Articulated Legs
+        if (isMoving) {
+          const swing = Math.sin(agent.walkCycle) * 0.45;
+          rig.leftLeg.rotation.x = swing;
+          rig.rightLeg.rotation.x = -swing;
+          rig.torso.position.y = 0.84 + Math.abs(Math.cos(agent.walkCycle)) * 0.04;
+        } else {
+          rig.leftLeg.rotation.x = THREE.MathUtils.damp(rig.leftLeg.rotation.x, 0, 8, dt);
+          rig.rightLeg.rotation.x = THREE.MathUtils.damp(rig.rightLeg.rotation.x, 0, 8, dt);
+          const breathSpeed = emotion === 'Panicked' ? 6.5 : emotion === 'Angry' ? 4.2 : 2.2;
+          rig.torso.position.y = 0.84 + Math.sin(elapsed * breathSpeed + agent.x) * 0.028;
+        }
+
+        // Expressive Emotion & Weather Body Language (Arms, Torso Lean, Articulated Head)
+        let targetLeftArmX = isMoving ? -Math.sin(agent.walkCycle) * 0.35 : 0;
+        let targetLeftArmZ = 0;
+        let targetRightArmX = isMoving ? Math.sin(agent.walkCycle) * 0.35 : 0;
+        let targetRightArmZ = 0;
+        let targetTorsoX = 0;
+        let targetHeadX = 0;
+        let targetHeadY = 0;
+        let targetHeadZ = 0;
+
+        if (emotion === 'Friendly') {
+          if (playerClose) {
+            // Warm friendly wave + affirmative head nod
+            targetRightArmX = -2.35;
+            targetRightArmZ = -0.35 + Math.sin(elapsed * 7.5) * 0.25;
+            targetHeadX = Math.sin(elapsed * 4.0) * 0.14;
+          } else {
+            targetHeadX = Math.sin(elapsed * 1.8) * 0.05;
+          }
+        } else if (emotion === 'Suspicious') {
+          // Guarded crossed-arm posture + suspicious head tilt
+          targetLeftArmX = -0.82;
+          targetLeftArmZ = 0.45;
+          targetRightArmX = -0.82;
+          targetRightArmZ = -0.45;
+          targetHeadZ = 0.16;
+          targetHeadY = Math.sin(elapsed * 1.6) * 0.22;
+        } else if (emotion === 'Angry') {
+          // Aggressive forward lean + shaking wrench/fist + head shake
+          targetTorsoX = 0.12;
+          targetRightArmX = -1.35 + Math.sin(elapsed * 9.5) * 0.35;
+          targetLeftArmX = -0.45;
+          targetHeadY = Math.sin(elapsed * 8.0) * 0.26;
+        } else if (emotion === 'Panicked') {
+          // Rapid anxious left-right glances + defensive raised hands
+          targetLeftArmX = -1.15 + Math.sin(elapsed * 8) * 0.1;
+          targetRightArmX = -1.15 - Math.sin(elapsed * 8) * 0.1;
+          targetLeftArmZ = -0.22;
+          targetRightArmZ = 0.22;
+          targetHeadY = Math.sin(elapsed * 6.5) * 0.52;
+        } else {
+          // Neutral signature work idles
+          if (id === 'marco') {
+            targetRightArmX = -0.42 + Math.sin(elapsed * 2.6) * 0.14;
+          } else if (id === 'elena') {
+            targetRightArmX = -0.58 + Math.sin(elapsed * 1.8) * 0.06;
+          } else if (id === 'marcus') {
+            targetLeftArmX = -0.25;
+            targetHeadY = Math.sin(elapsed * 1.2) * 0.28;
+          }
+          // Subtle rain shield gesture when out in Heavy Neon Rain
+          if (isRain && !playerClose) {
+            targetLeftArmX = -1.85;
+            targetHeadX = 0.12;
+          }
+        }
+
+        rig.leftArm.rotation.x = THREE.MathUtils.damp(rig.leftArm.rotation.x, targetLeftArmX, 8, dt);
+        rig.leftArm.rotation.z = THREE.MathUtils.damp(rig.leftArm.rotation.z, targetLeftArmZ, 8, dt);
+        rig.rightArm.rotation.x = THREE.MathUtils.damp(rig.rightArm.rotation.x, targetRightArmX, 8, dt);
+        rig.rightArm.rotation.z = THREE.MathUtils.damp(rig.rightArm.rotation.z, targetRightArmZ, 8, dt);
+        rig.torso.rotation.x = THREE.MathUtils.damp(rig.torso.rotation.x, targetTorsoX, 8, dt);
+        rig.head.rotation.x = THREE.MathUtils.damp(rig.head.rotation.x, targetHeadX, 9, dt);
+        rig.head.rotation.y = THREE.MathUtils.damp(rig.head.rotation.y, targetHeadY, 9, dt);
+        rig.head.rotation.z = THREE.MathUtils.damp(rig.head.rotation.z, targetHeadZ, 9, dt);
+
+        if (rig.ringMesh) {
+          const ringMat = rig.ringMesh.material as THREE.MeshBasicMaterial;
+          ringMat.color.setHex(EMOTION_RING_HEX[emotion]);
+          const pulseRate = emotion === 'Panicked' || emotion === 'Angry' ? 9.5 : 5.5;
+          const s = dist < 120 ? 1.26 + Math.sin(elapsed * pulseRate) * 0.1 : 1;
+          rig.ringMesh.scale.set(s, s, 1);
+        }
+      }
+
+      // 3. Animate Ambient 3D Traffic & Police Cruisers
+      for (const car of trafficList) {
+        const speedMult = car.isPolice && (isHeist || isCheckpoint) ? 1.55 : 1;
+        const distToPlayer = Math.hypot(car.x - p.x, car.y - p.y);
+        if (distToPlayer > 78) {
+          car.x += car.vx * speedMult * dt;
+          car.y += car.vy * speedMult * dt;
+          for (const wheel of car.rig.wheels) {
+            wheel.rotation.x += 12 * speedMult * dt;
+          }
+        }
+        if (car.x > WORLD_WIDTH + 80) car.x = -80;
+        if (car.x < -80) car.x = WORLD_WIDTH + 80;
+        if (car.y > 1220) car.y = -60;
+        if (car.y < -80) car.y = 1210;
+
+        car.rig.group.position.set(car.x / SCALE, 0, car.y / SCALE);
+
+        if (car.isPolice && car.rig.sirenRed && car.rig.sirenBlue) {
+          const active = isHeist || isCheckpoint;
+          const flash = Math.floor(elapsed * 10) % 2 === 0;
+          (car.rig.sirenRed.material as THREE.MeshStandardMaterial).emissiveIntensity =
+            active ? (flash ? 3.5 : 0.2) : 0.15;
+          (car.rig.sirenBlue.material as THREE.MeshStandardMaterial).emissiveIntensity =
+            active ? (flash ? 0.2 : 3.5) : 0.15;
+        }
+      }
+
+      // 4. Gentle 3D Palm Sway
+      for (const pt of palmGroups) {
+        pt.group.rotation.z = Math.sin(elapsed * 1.4 + pt.phase) * 0.035;
+      }
+
+      // 5. Smooth Third-Person GTA Chase Camera / Aerial Camera
+      const px3 = p.x / SCALE;
+      const pz3 = p.y / SCALE;
+      const activeCar = p.inVehicleId
+        ? vehiclesRef.current.find((v) => v.id === p.inVehicleId) || null
+        : null;
+
+      // Dynamic FOV widening on boost/speed
+      const speedRatio = activeCar
+        ? Math.min(1, Math.abs(activeCar.speed) / activeCar.maxSpeed)
+        : 0;
+      const targetFov = 54 + speedRatio * 10;
+      if (Math.abs(camera.fov - targetFov) > 0.05) {
+        camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 5, dt);
+        camera.updateProjectionMatrix();
+      }
+
+      if (cameraCtrlRef.current.mode === 'aerial') {
+        const d = cameraCtrlRef.current.distance * 1.65;
+        _camDesired.set(
+          px3 + Math.sin(cameraCtrlRef.current.yawOffset) * d * 0.65,
+          d * 1.25,
+          pz3 + Math.cos(cameraCtrlRef.current.yawOffset) * d * 0.65
+        );
+        _camTarget.set(px3, 0.8, pz3);
+      } else {
+        // Chase cam behind vehicle when driving, or smoothly orbiting behind player on foot
+        const baseYaw = activeCar
+          ? Math.atan2(-Math.cos(activeCar.angle), -Math.sin(activeCar.angle))
+          : cameraCtrlRef.current.yawOffset;
+        const dist =
+          cameraCtrlRef.current.distance + (activeCar ? 2.5 + speedRatio * 2.2 : 0);
+        const height = activeCar ? 6.4 : 7.6;
+
+        _camDesired.set(
+          px3 + Math.sin(baseYaw) * dist,
+          height,
+          pz3 + Math.cos(baseYaw) * dist
+        );
+        _camTarget.set(px3, activeCar ? 1.2 : 1.7, pz3);
+      }
+
+      camera.position.x = THREE.MathUtils.damp(camera.position.x, _camDesired.x, 6.5, dt);
+      camera.position.y = THREE.MathUtils.damp(camera.position.y, _camDesired.y, 6.5, dt);
+      camera.position.z = THREE.MathUtils.damp(camera.position.z, _camDesired.z, 6.5, dt);
+      camera.lookAt(_camTarget);
+
+      // 6. Animate 3D Falling Neon Rain Volume around Player
+      rainLines.visible = isRain;
+      if (isRain) {
+        rainLines.position.set(px3, 0, pz3);
+        const posAttr = rainGeo.getAttribute('position') as THREE.BufferAttribute;
+        const arr = posAttr.array as Float32Array;
+        const fall = dt * 36;
+        for (let i = 0; i < RAIN_COUNT; i++) {
+          let yTop = arr[i * 6 + 1] - fall;
+          if (yTop < 0) yTop = 26 + Math.random() * 4;
+          arr[i * 6 + 1] = yTop;
+          arr[i * 6 + 4] = yTop - 1.45;
+        }
+        posAttr.needsUpdate = true;
+      }
+
+      // Animate 3D Active Side-Quest Beacon
+      const liveQuest = activeQuestRef.current;
+      if (liveQuest && liveQuest.status === 'active') {
+        questBeacon.group.visible = true;
+        questBeacon.group.position.set(
+          liveQuest.targetX / SCALE,
+          0,
+          liveQuest.targetY / SCALE
+        );
+        questBeacon.crystal.rotation.y = elapsed * 2.4;
+        questBeacon.crystal.position.y = 2.6 + Math.sin(elapsed * 3.2) * 0.35;
+        const qPulse = 1 + Math.sin(elapsed * 5) * 0.14;
+        questBeacon.ring.scale.set(qPulse, qPulse, 1);
+      } else {
+        questBeacon.group.visible = false;
+      }
+
+      renderer.render(scene, camera);
+
+      // Update Corner Radar Minimap
+      if (radarRef.current) {
+        drawRadarOverlay(
+          radarRef.current,
+          p.x,
+          p.y,
+          p.angle,
+          isHeist,
+          showStingBoat,
+          liveQuest && liveQuest.status === 'active'
+            ? { x: liveQuest.targetX, y: liveQuest.targetY }
+            : null,
+          vehiclesRef.current,
+          npcAgentsRef.current
+        );
+      }
+
+      // Update React HUD & Projected 3D NPC Nameplates + Floating Speech Bubbles at ~15 Hz
+      hudTimer += dt;
+      if (hudTimer >= 0.065) {
+        hudTimer = 0;
+
+        const rect = canvas.getBoundingClientRect();
+        const labels = {} as Record<NpcId, ProjectedNpcLabel>;
+        for (const id of NPC_ORDER) {
+          const agent = npcAgentsRef.current[id];
+          _projVec.set(agent.x / SCALE, 2.62, agent.y / SCALE);
+          _projVec.project(camera);
+          const inFront = _projVec.z < 1;
+          const sx = (_projVec.x * 0.5 + 0.5) * rect.width;
+          const sy = (-_projVec.y * 0.5 + 0.5) * rect.height;
+          const onScreen =
+            inFront &&
+            sx > -40 &&
+            sx < rect.width + 40 &&
+            sy > 10 &&
+            sy < rect.height - 20;
+
+          const activeSpeech = speechBubblesRef.current[id];
+          const bubbleText =
+            activeSpeech && activeSpeech.expiresAt > nowMs
+              ? activeSpeech.text
+              : agent.barkText && agent.barkUntil > nowMs
+                ? agent.barkText
+                : null;
+
+          labels[id] = { id, x: sx, y: sy, visible: onScreen, bubbleText };
+        }
+
+        let nearbyNpcId: NpcId | null = null;
+        let bestNpcDist = 125;
+        for (const id of NPC_ORDER) {
+          const agent = npcAgentsRef.current[id];
+          const d = Math.hypot(agent.x - p.x, agent.y - p.y);
+          if (d < bestNpcDist) {
+            bestNpcDist = d;
+            nearbyNpcId = id;
+          }
+        }
+
+        const nearPier9Sting =
+          showStingBoat &&
+          Math.hypot(
+            PIER9_INTERCEPT_POS.x - p.x,
+            PIER9_INTERCEPT_POS.y - p.y
+          ) < 145;
+
+        const nearActiveQuest = Boolean(
+          liveQuest &&
+            liveQuest.status === 'active' &&
+            Math.hypot(liveQuest.targetX - p.x, liveQuest.targetY - p.y) < 125
+        );
+
+        let nearbyVehicleName: string | null = null;
+        if (!p.inVehicleId) {
+          for (const v of vehiclesRef.current) {
+            if (Math.hypot(v.x - p.x, v.y - p.y) < 72) {
+              nearbyVehicleName = v.name;
+              break;
+            }
+          }
+        }
+
+        const nextDistrict = getDistrictLabel(p.x, p.y);
+        const speedMph = activeCar
+          ? Math.round(Math.abs(activeCar.speed) * 0.24)
+          : 0;
+        const espressoSecondsLeft = espressoActive
+          ? Math.max(0, Math.ceil((effects.espressoBoostUntil - nowMs) / 1000))
+          : 0;
+
+        if (nearbyNpcId && nearbyNpcId !== lastNearbyNpcId) {
+          onFocusRef.current(nearbyNpcId);
+        }
+        lastNearbyNpcId = nearbyNpcId;
+
+        setHud({
+          nearbyNpcId,
+          nearbyVehicleName,
+          inVehicleName: activeCar?.name ?? null,
+          nearPier9Sting,
+          nearActiveQuest,
+          espressoSecondsLeft,
+          districtName: nextDistrict,
+          speedMph,
+          cameraMode: cameraCtrlRef.current.mode,
+          labels,
+        });
+      }
+
+      if (isSoftwareGl) afterDraw(tick);
+      else frameId = requestAnimationFrame(tick);
+    }
+
+    frameId = requestAnimationFrame(tick);
+
+    return () => {
+      disposed = true;
+      cancelAnimationFrame(frameId);
+      clearTimeout(frameId);
+      ro.disconnect();
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      canvas.removeEventListener('wheel', onWheel);
+      canvas.removeEventListener('contextmenu', onContextMenu);
+      canvas.removeEventListener('webglcontextlost', onContextLost);
+      canvas.removeEventListener('webglcontextrestored', onContextRestored);
+
+      scene.traverse((obj) => {
+        if (obj instanceof THREE.Mesh || obj instanceof THREE.LineSegments) {
+          obj.geometry?.dispose();
+          if (Array.isArray(obj.material)) {
+            obj.material.forEach((m) => m.dispose());
+          } else {
+            obj.material?.dispose();
+          }
+        }
+      });
+      envTex.dispose();
+      shadowTex.dispose();
+      winTexCyan.dispose();
+      winTexPink.dispose();
+      winTexAmber.dispose();
+      renderer.dispose();
+      if (canvas.parentElement === container) {
+        container.removeChild(canvas);
+      }
+    };
+  }, []);
+
+  const nearbyNpc = hud.nearbyNpcId ? NPC_PROFILES[hud.nearbyNpcId] : null;
+  const nearbyRuntime = hud.nearbyNpcId ? npcs[hud.nearbyNpcId] : null;
+  const nearbyEmotionStyle = nearbyRuntime
+    ? EMOTION_STYLES[nearbyRuntime.emotion]
+    : null;
+
+  const dayNight = computeDayNightTheme(world.clockMinutes, world.weather);
+  const isSunsetWindow =
+    dayNight.phaseKey === 'sunset' || dayNight.phaseKey === 'dusk';
+
+  const containerThemeVars = {
+    '--hc-sky-top': dayNight.skyTop,
+    '--hc-sky-mid': dayNight.skyMid,
+    '--hc-sky-low': dayNight.skyLow,
+    '--hc-sky-horizon': dayNight.skyHorizon,
+    '--hc-horizon-glow': dayNight.horizonGlow,
+    '--hc-veil-top': dayNight.lightingVeilTop,
+    '--hc-veil-bottom': dayNight.lightingVeilBottom,
+  } as CSSProperties;
+
+  return (
+    <main
+      data-time-phase={dayNight.phaseKey}
+      style={containerThemeVars}
+      className="flex-1 min-w-0 h-full relative hack-city-sky overflow-hidden select-none"
+    >
+      {/* Dedicated Transparent WebGL Mount Container */}
+      <div ref={mountRef} className="relative z-[1] w-full h-full cursor-crosshair" />
+
+      {/* Atmospheric Theme Lighting Overlay (Neon Sunset <-> Deep Midnight) */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 z-[5] hack-city-lighting-veil"
+      />
+
+      {/* Graceful WebGL Fallback */}
+      {webglLost && (
+        <div className="absolute inset-0 z-30 hack-city-sky flex flex-col items-center justify-center p-6 text-center">
+          <p className="font-display text-lg font-semibold text-white">
+            3D WebGL Context Unavailable
+          </p>
+          <p className="text-xs text-slate-400 mt-1 max-w-sm">
+            Your browser temporarily paused WebGL. You can still talk to every
+            NPC using the compact Chat panel on the right.
+          </p>
+        </div>
+      )}
+
+      {/* Projected 3D Floating NPC Nameplates & Comic Speech Bubbles (Semantic DOM) */}
+      <div className="pointer-events-none absolute inset-0 overflow-hidden z-10">
+        {NPC_ORDER.map((id) => {
+          const lbl = hud.labels[id];
+          if (!lbl || !lbl.visible) return null;
+          const prof = NPC_PROFILES[id];
+          const rt = npcs[id];
+          const emStyle = EMOTION_STYLES[rt.emotion];
+          return (
+            <div
+              key={id}
+              style={{
+                transform: `translate(-50%, -100%) translate3d(${lbl.x}px, ${lbl.y}px, 0)`,
+              }}
+              className="absolute top-0 left-0 flex flex-col items-center gap-1.5"
+            >
+              {lbl.bubbleText && (
+                <div className="max-w-[225px] px-2.5 py-1.5 rounded-xl bg-[#100D20]/95 border border-cyan-400/50 text-[11px] leading-snug text-slate-100 shadow-lg text-center line-clamp-2">
+                  &ldquo;{lbl.bubbleText}&rdquo;
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => onTalkToNpc(id)}
+                className="pointer-events-auto px-2.5 py-1 rounded-lg bg-[#0B0917]/90 border border-slate-400/30 hover:border-cyan-400/70 transition-colors text-left"
+              >
+                <div className="font-display text-[11px] font-semibold text-white whitespace-nowrap leading-tight">
+                  {prof.shortName}
+                </div>
+                <div className="text-[10px] font-mono tabular-nums whitespace-nowrap flex items-center gap-1.5">
+                  <span className={emStyle.textClass}>{rt.emotion}</span>
+                  <span className="text-slate-500">·</span>
+                  <span className="text-slate-300">{rt.trust}%</span>
+                </div>
+              </button>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Top-Left District, Speed & Active World Buffs Readout */}
+      <div className="pointer-events-none absolute top-4 left-4 z-20 flex flex-col items-start gap-2">
+        <div className="bg-[#0B0917]/92 border border-slate-400/20 rounded-xl px-3.5 py-2 flex items-center gap-2.5">
+          <Compass className="w-4 h-4 text-cyan-400 shrink-0" />
+          <div className="leading-tight">
+            <div className="font-display text-sm font-semibold text-white flex items-center gap-2">
+              <span>{hud.districtName}</span>
+              <span
+                className="text-[10px] font-mono font-medium uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/10"
+                style={{ color: dayNight.hudAccentHex }}
+              >
+                {dayNight.phaseLabel}
+              </span>
+            </div>
+            <div className="text-[11px] text-slate-400 font-mono tabular-nums">
+              {hud.inVehicleName
+                ? `${hud.inVehicleName} · ${hud.speedMph} MPH`
+                : '3D Free Roam · WASD or Click'}
+            </div>
+          </div>
+        </div>
+
+        {(worldEffects.bansheeTuned ||
+          hud.espressoSecondsLeft > 0 ||
+          worldEffects.pier9StingActive ||
+          worldEffects.pier9Arrested ||
+          (activeQuest && activeQuest.status === 'active')) && (
+          <div className="flex flex-wrap items-center gap-1.5 max-w-[340px]">
+            {activeQuest && activeQuest.status === 'active' && (
+              <span className="px-2 py-0.5 rounded-md bg-cyan-500/25 border border-cyan-300/60 text-[11px] font-semibold text-cyan-100">
+                Quest: {activeQuest.title} ({activeQuest.targetLabel})
+              </span>
+            )}
+            {worldEffects.bansheeTuned && (
+              <span className="px-2 py-0.5 rounded-md bg-cyan-500/20 border border-cyan-400/45 text-[11px] font-medium text-cyan-200">
+                Turbo Banshee Tuned (+35%)
+              </span>
+            )}
+            {hud.espressoSecondsLeft > 0 && (
+              <span className="px-2 py-0.5 rounded-md bg-amber-500/20 border border-amber-400/45 text-[11px] font-medium text-amber-200 font-mono tabular-nums">
+                Espresso Sprint {hud.espressoSecondsLeft}s
+              </span>
+            )}
+            {worldEffects.pier9StingActive && !worldEffects.pier9Arrested && (
+              <span className="px-2 py-0.5 rounded-md bg-fuchsia-500/25 border border-fuchsia-400/60 text-[11px] font-semibold text-fuchsia-100">
+                Objective: Intercept Boat at Pier 9
+              </span>
+            )}
+            {worldEffects.pier9Arrested && (
+              <span className="px-2 py-0.5 rounded-md bg-emerald-500/25 border border-emerald-400/55 text-[11px] font-semibold text-emerald-200">
+                Case Closed · Heist Crew Arrested
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Top-Right Time Theme Toggle, Camera Angle & Quick Walk Waypoints */}
+      <div className="absolute top-4 right-4 z-20 flex items-center gap-1.5">
+        {onSetClockMinutes && (
+          <button
+            type="button"
+            onClick={() => onSetClockMinutes(isSunsetWindow ? 105 : 1110)}
+            title={
+              isSunsetWindow
+                ? 'Shift city to Deep Midnight (01:45 AM)'
+                : 'Shift city to Neon Sunset (06:30 PM)'
+            }
+            className={`px-2.5 py-1.5 rounded-lg bg-[#0B0917]/92 border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+              isSunsetWindow
+                ? 'border-amber-400/55 text-amber-200 hover:border-indigo-400/60'
+                : 'border-indigo-400/40 text-slate-200 hover:border-amber-400/60'
+            }`}
+          >
+            {isSunsetWindow ? (
+              <Sunset className="w-3.5 h-3.5 text-amber-400" />
+            ) : (
+              <Moon className="w-3.5 h-3.5 text-indigo-300" />
+            )}
+            <span>{isSunsetWindow ? 'Deep Midnight' : 'Neon Sunset'}</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={toggleCameraMode}
+          title="Switch 3D camera angle (C)"
+          className="px-2.5 py-1.5 rounded-lg bg-[#0B0917]/92 border border-slate-400/20 hover:border-cyan-400/50 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+        >
+          <Camera className="w-3.5 h-3.5 text-cyan-400" />
+          <span>{hud.cameraMode === 'chase' ? 'Chase Cam' : 'Aerial Cam'}</span>
+        </button>
+
+        <div className="hidden lg:flex items-center gap-1 bg-[#0B0917]/92 border border-slate-400/20 rounded-lg p-1">
+          <span className="text-[11px] text-slate-400 px-1.5 inline-flex items-center gap-1">
+            <Navigation className="w-3 h-3 text-cyan-400" />
+            Go:
+          </span>
+          {NPC_ORDER.map((id) => {
+            const prof = NPC_PROFILES[id];
+            const spot = NPC_PLACEMENTS[id];
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => {
+                  playerRef.current.inVehicleId = null;
+                  onVehicleChangeRef.current?.(null);
+                  waypointRef.current = {
+                    x: spot.spawnPlayerX,
+                    y: spot.spawnPlayerY,
+                  };
+                  onFocusNpc(id);
+                }}
+                className="px-2 py-1 rounded text-xs font-medium text-slate-200 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap"
+              >
+                {prof.shortName.split(' ')[0]}
+              </button>
+            );
+          })}
+          {activeQuest && activeQuest.status === 'active' && (
+            <button
+              type="button"
+              onClick={() => {
+                playerRef.current.inVehicleId = null;
+                onVehicleChangeRef.current?.(null);
+                waypointRef.current = {
+                  x: activeQuest.targetX,
+                  y: activeQuest.targetY,
+                };
+              }}
+              className="px-2 py-1 rounded text-xs font-semibold text-cyan-200 bg-cyan-500/20 hover:bg-cyan-500/35 transition-colors whitespace-nowrap"
+            >
+              Quest
+            </button>
+          )}
+          {worldEffects.pier9StingActive && !worldEffects.pier9Arrested && (
+            <button
+              type="button"
+              onClick={() => {
+                playerRef.current.inVehicleId = null;
+                onVehicleChangeRef.current?.(null);
+                waypointRef.current = {
+                  x: PIER9_INTERCEPT_POS.x,
+                  y: PIER9_INTERCEPT_POS.y - 35,
+                };
+              }}
+              className="px-2 py-1 rounded text-xs font-semibold text-amber-200 bg-amber-500/20 hover:bg-amber-500/35 transition-colors whitespace-nowrap"
+            >
+              Pier 9
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Bottom-Left Corner Radar Minimap */}
+      <div className="pointer-events-none absolute bottom-4 left-4 z-20 rounded-xl overflow-hidden border border-cyan-400/35 bg-[#0B0917]/92">
+        <canvas ref={radarRef} width={164} height={112} className="block" />
+      </div>
+
+      {/* Bottom-Center Interaction Prompts (Pier 9 Bust / Talk [E] / Drive [F]) */}
+      <div className="absolute bottom-5 left-1/2 -translate-x-1/2 flex flex-col items-center gap-2 z-20 max-w-[90%]">
+        {hud.nearPier9Sting && (
+          <button
+            type="button"
+            onClick={() => onCompletePier9Ref.current?.()}
+            className="flex items-center gap-3 px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-left transition-colors shadow-xl"
+          >
+            <span className="font-mono text-xs font-bold px-2 py-0.5 rounded bg-slate-950 text-amber-300 shrink-0">
+              E
+            </span>
+            <div className="min-w-0">
+              <div className="text-sm font-display font-bold whitespace-nowrap">
+                Intercept Getaway Crew
+              </div>
+              <div className="text-xs text-slate-900/80 whitespace-nowrap">
+                Spring Inspector Arjun&apos;s Harbor Pier 9 Sting
+              </div>
+            </div>
+          </button>
+        )}
+
+        {hud.nearActiveQuest && activeQuest && !hud.nearPier9Sting && (
+          <button
+            type="button"
+            onClick={() => onCompleteQuestRef.current?.(activeQuest.id)}
+            className="flex items-center gap-3 px-4 py-2.5 rounded-xl bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-semibold text-left transition-colors shadow-xl"
+          >
+            <span className="font-mono text-xs font-bold px-2 py-0.5 rounded bg-slate-950 text-cyan-300 shrink-0">
+              E
+            </span>
+            <div className="min-w-0">
+              <div className="text-sm font-display font-bold whitespace-nowrap">
+                Complete: {activeQuest.title}
+              </div>
+              <div className="text-xs text-slate-900/80 truncate max-w-[260px]">
+                {activeQuest.objectiveText}
+              </div>
+            </div>
+          </button>
+        )}
+
+        {nearbyNpc &&
+          nearbyRuntime &&
+          nearbyEmotionStyle &&
+          !hud.nearPier9Sting &&
+          !hud.nearActiveQuest && (
+          <button
+            type="button"
+            onClick={() => onTalkToNpc(nearbyNpc.id)}
+            className="flex items-center gap-3 px-4 py-2.5 rounded-xl bg-[#100D20]/95 hover:bg-[#1B1636] border border-cyan-400/55 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+          >
+            <span className="font-mono text-xs font-semibold px-2 py-0.5 rounded bg-cyan-500 text-slate-950 shrink-0">
+              E
+            </span>
+            <div className="min-w-0">
+              <div className="text-sm font-display font-semibold text-white flex items-center gap-2 whitespace-nowrap">
+                <span>Talk to {nearbyNpc.shortName}</span>
+                <span className={`text-xs font-sans font-medium ${nearbyEmotionStyle.textClass}`}>
+                  {nearbyRuntime.emotion}
+                </span>
+              </div>
+              <div className="text-xs text-slate-400 truncate">
+                {nearbyNpc.role} · Trust {nearbyRuntime.trust}%
+              </div>
+            </div>
+            <MessageSquare className="w-4 h-4 text-cyan-400 shrink-0 ml-1" />
+          </button>
+        )}
+
+        {(hud.nearbyVehicleName || hud.inVehicleName) && (
+          <button
+            type="button"
+            onClick={toggleVehicleAction}
+            className="flex items-center gap-2.5 px-3.5 py-2 rounded-xl bg-[#100D20]/95 hover:bg-[#1B1636] border border-fuchsia-400/50 text-xs font-medium text-slate-100 transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fuchsia-400"
+          >
+            <span className="font-mono text-[11px] font-semibold px-1.5 py-0.5 rounded bg-fuchsia-500 text-white">
+              F
+            </span>
+            <Car className="w-3.5 h-3.5 text-fuchsia-300" />
+            <span>
+              {hud.inVehicleName
+                ? `Exit ${hud.inVehicleName}`
+                : `Drive ${hud.nearbyVehicleName}`}
+            </span>
+          </button>
+        )}
+      </div>
+
+      {/* Bottom-Right Compact Controls Legend & Mobile D-Pad */}
+      <div className="absolute bottom-4 right-4 z-20 flex flex-col items-end gap-2">
+        <div className="grid grid-cols-3 gap-1 sm:hidden bg-[#0B0917]/90 p-1.5 rounded-xl border border-slate-400/20">
+          <div />
+          <button
+            type="button"
+            onPointerDown={() => (dpadRef.current.up = true)}
+            onPointerUp={() => (dpadRef.current.up = false)}
+            onPointerLeave={() => (dpadRef.current.up = false)}
+            aria-label="Move Forward"
+            className="w-10 h-10 rounded-lg bg-[#17132B] text-slate-200 flex items-center justify-center active:bg-cyan-500 active:text-slate-950"
+          >
+            <ChevronUp className="w-5 h-5" />
+          </button>
+          <div />
+          <button
+            type="button"
+            onPointerDown={() => (dpadRef.current.left = true)}
+            onPointerUp={() => (dpadRef.current.left = false)}
+            onPointerLeave={() => (dpadRef.current.left = false)}
+            aria-label="Move Left"
+            className="w-10 h-10 rounded-lg bg-[#17132B] text-slate-200 flex items-center justify-center active:bg-cyan-500 active:text-slate-950"
+          >
+            <ChevronLeft className="w-5 h-5" />
+          </button>
+          <button
+            type="button"
+            onPointerDown={() => (dpadRef.current.down = true)}
+            onPointerUp={() => (dpadRef.current.down = false)}
+            onPointerLeave={() => (dpadRef.current.down = false)}
+            aria-label="Move Back"
+            className="w-10 h-10 rounded-lg bg-[#17132B] text-slate-200 flex items-center justify-center active:bg-cyan-500 active:text-slate-950"
+          >
+            <ChevronDown className="w-5 h-5" />
+          </button>
+          <button
+            type="button"
+            onPointerDown={() => (dpadRef.current.right = true)}
+            onPointerUp={() => (dpadRef.current.right = false)}
+            onPointerLeave={() => (dpadRef.current.right = false)}
+            aria-label="Move Right"
+            className="w-10 h-10 rounded-lg bg-[#17132B] text-slate-200 flex items-center justify-center active:bg-cyan-500 active:text-slate-950"
+          >
+            <ChevronRight className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="hidden lg:flex items-center gap-2 bg-[#0B0917]/92 border border-slate-400/20 rounded-lg px-3 py-1.5 text-[11px] text-slate-400 font-mono">
+          <span>WASD Move</span>
+          <span aria-hidden="true">·</span>
+          <span>R-Drag Orbit</span>
+          <span aria-hidden="true">·</span>
+          <span>F Car</span>
+          <span aria-hidden="true">·</span>
+          <span>E Talk</span>
+          <span aria-hidden="true">·</span>
+          <span>C Cam</span>
+        </div>
+      </div>
+    </main>
+  );
+}
+
+function drawRadarOverlay(
+  canvas: HTMLCanvasElement,
+  px: number,
+  py: number,
+  pAngle: number,
+  isHeist: boolean,
+  pier9StingActive: boolean,
+  activeQuestPos: { x: number; y: number } | null,
+  vehicles: ParkedVehicle[],
+  npcAgents: Record<NpcId, { x: number; y: number }>
+) {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const w = canvas.width;
+  const h = canvas.height;
+  const sx = w / WORLD_WIDTH;
+  const sy = h / WORLD_HEIGHT;
+
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = '#0B0917';
+  ctx.fillRect(0, 0, w, h);
+
+  // Water
+  ctx.fillStyle = 'rgba(14, 116, 144, 0.35)';
+  ctx.fillRect(0, WATER_RECT.y * sy, w, WATER_RECT.h * sy);
+
+  // Roads
+  ctx.fillStyle = 'rgba(148, 163, 184, 0.25)';
+  for (const r of ROAD_RECTS) {
+    ctx.fillRect(r.x * sx, r.y * sy, r.w * sx, r.h * sy);
+  }
+
+  // Bank heist alert dot
+  if (isHeist) {
+    ctx.fillStyle = 'rgba(244, 63, 142, 0.85)';
+    ctx.beginPath();
+    ctx.arc(260 * sx, 125 * sy, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Pier 9 Sting Objective Target Blip
+  if (pier9StingActive) {
+    ctx.fillStyle = '#F59E0B';
+    ctx.beginPath();
+    ctx.arc(
+      PIER9_INTERCEPT_POS.x * sx,
+      PIER9_INTERCEPT_POS.y * sy,
+      5.2,
+      0,
+      Math.PI * 2
+    );
+    ctx.fill();
+  }
+
+  // Active Dynamic Side-Quest Beacon Blip
+  if (activeQuestPos) {
+    ctx.fillStyle = '#22D3EE';
+    ctx.beginPath();
+    ctx.arc(activeQuestPos.x * sx, activeQuestPos.y * sy, 4.8, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Drivable cars
+  ctx.fillStyle = '#94A3B8';
+  for (const v of vehicles) {
+    ctx.fillRect(v.x * sx - 2, v.y * sy - 2, 4, 4);
+  }
+
+  // 3 Live Moving NPC blips
+  for (const id of NPC_ORDER) {
+    const spot = NPC_PLACEMENTS[id];
+    const agent = npcAgents[id];
+    ctx.fillStyle = spot.accentHex;
+    ctx.beginPath();
+    ctx.arc(agent.x * sx, agent.y * sy, 3.8, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Player directional arrow
+  ctx.save();
+  ctx.translate(px * sx, py * sy);
+  ctx.rotate(pAngle);
+  ctx.fillStyle = '#FFFFFF';
+  ctx.beginPath();
+  ctx.moveTo(5.5, 0);
+  ctx.lineTo(-4, -3.5);
+  ctx.lineTo(-2, 0);
+  ctx.lineTo(-4, 3.5);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
