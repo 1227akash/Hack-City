@@ -98,3 +98,10 @@ npm start
 - `npm run build` — Build the Vite frontend
 - `npm start` — Run the production server (`node server.ts`)
 - `npm run lint` — Type-check with TypeScript (`tsc --noEmit`)
+
+---
+
+## 👥 Contributors
+
+- **Akash** ([@1227akash](https://github.com/1227akash))
+- **Krishna** ([@Krishna1998](https://github.com/Krishna1998))
