@@ -33,10 +33,11 @@ Traditional game NPCs rely on rigid, pre-written dialogue trees. They forget wha
 
 - Original low-poly Sculta-Pipe sculpts for car bodywork, tapered cabins, clothing, boots and architecture, baked into reusable Three.js geometry. No extra runtime modeling dependency.
 - Tileable asphalt, pavement, timber and water materials, instanced lane markings/crosswalks, wet-weather shading and neon light falloff.
-- Distinct storefronts and roof details, more defined character silhouettes, car paint and spinning wheel details.
+- Distinct 3D building architecture, recessed windows, roof crowns, industrial roller doors and tailored storefronts; sculpted vehicle and character details.
+- Detailed feather-leaf palms, flowering roadside shrubs, tree wells and slatted benches. Landscape instances are spatially batched, with deterministic road- and spawn-safe placement.
 - Adaptive render resolution, player-centred shadow coverage on GPU devices, throttled shadow and radar updates, and disposal of scene resources.
 
-See [offline mesh authoring](tools/sculta/README.md) to regenerate these original assets.
+See [offline mesh authoring](tools/sculta/README.md) to regenerate these original assets. Run `node --import tsx tools/tests/landscaping.mjs` to check landscape placement and geometry.
 
 ## 🛠️ Tech Stack
 

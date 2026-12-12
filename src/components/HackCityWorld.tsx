@@ -16,6 +16,8 @@ import {
 } from 'lucide-react';
 import { computeDayNightTheme } from '../game/dayNightTheme';
 import { createRoadNetwork, createSurfaceTexture, tileTop } from '../game/citySurfaces';
+import { createCityBuilding } from '../game/architecture';
+import { createPalmTree3D, createStreetLandscaping } from '../game/landscaping';
 import { EMOTION_STYLES, NPC_ORDER, NPC_PROFILES } from '../data/npcs';
 import {
   BUILDINGS,
@@ -33,17 +35,14 @@ import {
   type ParkedVehicle,
 } from '../game/cityLayout';
 import {
-  createBuilding3D,
   createCharacterModel,
   createContactShadowTexture,
   createGetawayBoat3D,
   createLightFalloff,
-  createPalmTree3D,
   createPoliceChopper3D,
   createQuestBeacon3D,
   createStreetLamp3D,
   createVehicleModel,
-  createWindowTexture,
   type CharacterRig,
   type VehicleRig,
 } from '../game/models3d';
@@ -735,20 +734,8 @@ export function HackCityWorld({
     scene.add(roadNetwork);
 
     // ==================== 3D BUILDINGS, PALMS & LAMPS ====================
-    const winTexCyan = createWindowTexture('#22D3EE', maxAniso);
-    const winTexPink = createWindowTexture('#F43F8E', maxAniso);
-    const winTexAmber = createWindowTexture('#F59E0B', maxAniso);
-
-    for (const b of BUILDINGS) {
-      const tex =
-        b.neonColor === '#F59E0B'
-          ? winTexAmber
-          : b.neonColor === '#22D3EE' || b.neonColor === '#38BDF8'
-            ? winTexCyan
-            : winTexPink;
-      const bGroup = createBuilding3D(b, SCALE, tex, maxAniso);
-      scene.add(bGroup);
-    }
+    for (const b of BUILDINGS) scene.add(createCityBuilding(b,SCALE,maxAniso));
+    scene.add(createStreetLandscaping(SCALE));
 
     // Distant Perimeter Skyline Silhouette Towers (prevents harsh empty horizon)
     const silhouetteMat = new THREE.MeshStandardMaterial({
@@ -773,15 +760,15 @@ export function HackCityWorld({
     }
 
     // 3D Swaying Palm Trees
-    const palmGroups: Array<{ group: THREE.Group; phase: number }> = [];
-    for (const pt of PALM_TREES) {
-      const palm = createPalmTree3D();
+    const palmGroups: Array<{ group: THREE.Group; crown: THREE.Group; phase: number }> = [];
+    for (const [index,pt] of PALM_TREES.entries()) {
+      const {group:palm,crown} = createPalmTree3D(index);
       palm.position.set(pt.x / SCALE, 0, pt.y / SCALE);
       palm.rotation.y = pt.phase * 2.1;
       const s = 0.88 + (pt.radius - 21) * 0.08;
       palm.scale.setScalar(s);
       scene.add(palm);
-      palmGroups.push({ group: palm, phase: pt.phase });
+      palmGroups.push({ group: palm, crown, phase: pt.phase });
     }
 
     // Street lamps with soft baked neon light pools (no extra dynamic point lights).
@@ -1685,7 +1672,8 @@ export function HackCityWorld({
 
       // 4. Gentle 3D Palm Sway
       for (const pt of palmGroups) {
-        pt.group.rotation.z = Math.sin(elapsed * 1.4 + pt.phase) * 0.035;
+        pt.group.rotation.z = Math.sin(elapsed * 1.1 + pt.phase) * .012;
+        pt.crown.rotation.z = Math.sin(elapsed * 1.6 + pt.phase) * .045;
       }
 
       // 5. Smooth Third-Person GTA Chase Camera / Aerial Camera
@@ -1902,7 +1890,7 @@ export function HackCityWorld({
 
       const geometries = new Set<THREE.BufferGeometry>();
       const materials = new Set<THREE.Material>();
-      const textures = new Set<THREE.Texture>([shadowTex,winTexCyan,winTexPink,winTexAmber,asphaltTex,pavingTex,woodTex,waterTex]);
+      const textures = new Set<THREE.Texture>([shadowTex,asphaltTex,pavingTex,woodTex,waterTex]);
       scene.traverse((obj) => {
         if (obj instanceof THREE.Mesh || obj instanceof THREE.LineSegments) {
           geometries.add(obj.geometry);
