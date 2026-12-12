@@ -29,6 +29,15 @@ Traditional game NPCs rely on rigid, pre-written dialogue trees. They forget wha
 
 ---
 
+## 3D Graphics & Performance
+
+- Original low-poly Sculta-Pipe sculpts for car bodywork, tapered cabins, clothing, boots and architecture, baked into reusable Three.js geometry. No extra runtime modeling dependency.
+- Tileable asphalt, pavement, timber and water materials, instanced lane markings/crosswalks, wet-weather shading and neon light falloff.
+- Distinct storefronts and roof details, more defined character silhouettes, car paint and spinning wheel details.
+- Adaptive render resolution, player-centred shadow coverage on GPU devices, throttled shadow and radar updates, and disposal of scene resources.
+
+See [offline mesh authoring](tools/sculta/README.md) to regenerate these original assets.
+
 ## 🛠️ Tech Stack
 
 | Layer | Technologies |
