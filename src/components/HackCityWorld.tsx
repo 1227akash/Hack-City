@@ -18,6 +18,11 @@ import { computeDayNightTheme } from '../game/dayNightTheme';
 import { createRoadNetwork, createSurfaceTexture, tileTop } from '../game/citySurfaces';
 import { createCityBuilding } from '../game/architecture';
 import { createPalmTree3D, createStreetLandscaping } from '../game/landscaping';
+import {
+  PLAYER_RADIUS, NPC_RADIUS, advanceTraffic, circle, clearSegment, createAmbientTraffic, createCollisionWorld,
+  findVehicleExit, moveVehicle, moveWalker, nearestClear, overlaps, planWalk, vehicleShape,
+  type Body, type Point, type TrafficVehicle, type VehiclePose,
+} from '../game/collision';
 import { EMOTION_STYLES, NPC_ORDER, NPC_PROFILES } from '../data/npcs';
 import {
   BUILDINGS,
@@ -31,7 +36,6 @@ import {
   WATER_RECT,
   WORLD_HEIGHT,
   WORLD_WIDTH,
-  isPositionBlocked,
   type ParkedVehicle,
 } from '../game/cityLayout';
 import {
@@ -58,6 +62,7 @@ import type {
 
 const SCALE = 10; // 10 layout pixels = 1 Three.js meter (220m x 150m city)
 const PIER9_INTERCEPT_POS = { x: 420, y: 1345 };
+const cityPhysics = createCollisionWorld(SCALE);
 
 const EMOTION_RING_HEX: Record<NpcEmotion, number> = {
   Neutral: 0x38bdf8,
@@ -179,16 +184,6 @@ interface HackCityWorldProps {
     summary: string;
   }) => void;
   onSetClockMinutes?: (minutes: number) => void;
-}
-
-interface AmbientTraffic {
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
-  angle: number;
-  isPolice: boolean;
-  rig: VehicleRig;
 }
 
 interface ProjectedNpcLabel {
@@ -365,6 +360,82 @@ export function HackCityWorld({
     INITIAL_VEHICLES.map((v) => ({ ...v }))
   );
 
+  const trafficRef = useRef<TrafficVehicle[]>(createAmbientTraffic());
+  // Every moving actor queries the most recent positions of every other actor.
+  const dynamicBodies = (ignore:string):Body[] => {
+    const bodies:Body[]=[];
+    for (const v of vehiclesRef.current) {
+      const id='vehicle:'+v.id;
+      if(id!==ignore)bodies.push({id,shape:vehicleShape(v)});
+    }
+    for(const v of trafficRef.current)if(v.id!==ignore)bodies.push({id:v.id,shape:vehicleShape(v,true)});
+    for(const id of NPC_ORDER) {
+      const key='npc:'+id,agent=npcAgentsRef.current[id];
+      if(key!==ignore)bodies.push({id:key,shape:circle(agent.x,agent.y,NPC_RADIUS)});
+    }
+    const p=playerRef.current;
+    if(ignore!=='player'&&!p.inVehicleId)bodies.push({id:'player',shape:circle(p.x,p.y,PLAYER_RADIUS)});
+    return bodies;
+  };
+  const checkpointActive=()=>worldRef.current.cityEvent==='Police Checkpoint Lockdown';
+  const walkerBlocked=(id:string,radius:number,checkpoint=checkpointActive())=>{
+    const dynamic=dynamicBodies(id);
+    return (pos:Point)=>cityPhysics.blocked(circle(pos.x,pos.y,radius),{checkpoint,allowPier:true,dynamic});
+  };
+  const carBlocked=(id:string,ambient=false,checkpoint=checkpointActive())=>{
+    const dynamic=dynamicBodies(id);
+    return (pos:VehiclePose)=>cityPhysics.blocked(vehicleShape(pos,ambient),{checkpoint,ambient,dynamic});
+  };
+  const doorCorridorBlocked=(carId:string,checkpoint=checkpointActive())=>{
+    const dynamic=dynamicBodies('player').filter(body=>body.id!=='vehicle:'+carId);
+    return (pos:Point)=>cityPhysics.blocked(circle(pos.x,pos.y,PLAYER_RADIUS),{checkpoint,allowPier:true,dynamic});
+  };
+  const reachableCar=(p:Point,checkpoint=checkpointActive())=>{
+    let best:ParkedVehicle|null=null,bestDist=72;
+    for(const car of vehiclesRef.current) {
+      const dist=Math.hypot(car.x-p.x,car.y-p.y);
+      // Do not let the enter-car interaction teleport through a bench or wall.
+      if(dist<bestDist&&clearSegment(p,car,doorCorridorBlocked(car.id,checkpoint))){
+        best=car;bestDist=dist;
+      }
+    }
+    return best;
+  };
+  // Cached navigation paths are calculated only when a goal changes or a route is obstructed.
+  const routesRef=useRef(new Map<string,{goal:Point;points:Point[]|null;retryAt:number}>());
+  const routePoint=(id:string,from:Point,goal:Point,blocked:(p:Point)=>boolean,now:number)=>{
+    let route=routesRef.current.get(id);
+    if(!route||route.goal.x!==goal.x||route.goal.y!==goal.y||(!route.points&&now>=route.retryAt)) {
+      route={goal:{...goal},points:planWalk(from,goal,blocked),retryAt:now+900};
+      routesRef.current.set(id,route);
+    }
+    if(!route.points)return {point:null,done:false};
+    while(route.points.length&&Math.hypot(route.points[0].x-from.x,route.points[0].y-from.y)<4)route.points.shift();
+    return {point:route.points[0]??null,done:route.points.length===0};
+  };
+  const replanIfBlocked=(id:string,now:number)=>{
+    const route=routesRef.current.get(id);
+    if(route&&now>=route.retryAt){route.points=null;route.retryAt=now;}
+  };
+  const exitDrivenCar=()=>{
+    const p=playerRef.current;
+    if(!p.inVehicleId)return true;
+    const car=vehiclesRef.current.find(v=>v.id===p.inVehicleId);
+    if(!car){p.inVehicleId=null;onVehicleChangeRef.current?.(null);return true;}
+    car.speed=0;
+    const exit=findVehicleExit(car,walkerBlocked('player',PLAYER_RADIUS),doorCorridorBlocked(car.id));
+    // Stay safely seated when all doors are obstructed.
+    if(!exit)return false;
+    p.x=exit.x;p.y=exit.y;p.inVehicleId=null;
+    onVehicleChangeRef.current?.(null);
+    waypointRef.current=null;routesRef.current.delete('player');
+    return true;
+  };
+  const startWalkTo=(point:Point)=>{
+    if(!exitDrivenCar())return false;
+    waypointRef.current=point;routesRef.current.delete('player');return true;
+  };
+
   const [hud, setHud] = useState<HudState>({
     nearbyNpcId: activeNpcId,
     nearbyVehicleName: null,
@@ -390,56 +461,27 @@ export function HackCityWorld({
     if (!teleportTarget) return;
     const spot = NPC_PLACEMENTS[teleportTarget.npcId];
     const agent = npcAgentsRef.current[teleportTarget.npcId];
-    playerRef.current.inVehicleId = null;
+    const p=playerRef.current;
+    const safe=nearestClear({x:spot.spawnPlayerX,y:spot.spawnPlayerY},walkerBlocked('player',PLAYER_RADIUS),130);
+    if(!safe)return;
+    const oldCar=vehiclesRef.current.find(v=>v.id===p.inVehicleId);
+    if(oldCar)oldCar.speed=0;
+    p.inVehicleId=null;
     onVehicleChangeRef.current?.(null);
-    playerRef.current.x = spot.spawnPlayerX;
-    playerRef.current.y = spot.spawnPlayerY;
-    playerRef.current.angle = Math.atan2(
-      agent.y - spot.spawnPlayerY,
-      agent.x - spot.spawnPlayerX
-    );
-    waypointRef.current = null;
+    p.x=safe.x;p.y=safe.y;
+    p.angle=Math.atan2(agent.y-safe.y,agent.x-safe.x);
+    waypointRef.current=null;
+    routesRef.current.delete('player');
   }, [teleportTarget]);
 
   const toggleVehicleAction = () => {
     const p = playerRef.current;
-    const isCheckpoint =
-      worldRef.current.cityEvent === 'Police Checkpoint Lockdown';
-
     if (p.inVehicleId) {
-      const car = vehiclesRef.current.find((v) => v.id === p.inVehicleId);
-      if (car) {
-        car.speed = 0;
-        const exitAngles = [
-          car.angle - Math.PI / 2,
-          car.angle + Math.PI / 2,
-          car.angle + Math.PI,
-        ];
-        for (const a of exitAngles) {
-          const ex = car.x + Math.cos(a) * 44;
-          const ey = car.y + Math.sin(a) * 44;
-          if (!isPositionBlocked(ex, ey, 14, isCheckpoint, true)) {
-            p.x = ex;
-            p.y = ey;
-            break;
-          }
-        }
-      }
-      p.inVehicleId = null;
-      onVehicleChangeRef.current?.(null);
-      waypointRef.current = null;
+      exitDrivenCar();
       return;
     }
 
-    let best: ParkedVehicle | null = null;
-    let bestDist = 72;
-    for (const v of vehiclesRef.current) {
-      const d = Math.hypot(v.x - p.x, v.y - p.y);
-      if (d < bestDist) {
-        bestDist = d;
-        best = v;
-      }
-    }
+    const best=reachableCar(p);
     if (best) {
       p.inVehicleId = best.id;
       p.x = best.x;
@@ -447,6 +489,7 @@ export function HackCityWorld({
       p.angle = best.angle;
       onVehicleChangeRef.current?.(best.name);
       waypointRef.current = null;
+      routesRef.current.delete('player');
     }
   };
 
@@ -873,25 +916,14 @@ export function HackCityWorld({
       drivableRigs.set(v.id, rig);
     }
 
-    const trafficDefs = [
-      { x: 200, y: 285, vx: 115, vy: 0, angle: 0, color: '#38BDF8', isPolice: false },
-      { x: 1650, y: 365, vx: -125, vy: 0, angle: Math.PI, color: '#F472B6', isPolice: false },
-      { x: 450, y: 830, vx: 135, vy: 0, angle: 0, color: '#F59E0B', isPolice: false },
-      { x: 1920, y: 915, vx: -110, vy: 0, angle: Math.PI, color: '#818CF8', isPolice: false },
-      { x: 1165, y: 120, vx: 0, vy: 125, angle: Math.PI / 2, color: '#0F172A', isPolice: true },
-      { x: 625, y: 1050, vx: 0, vy: -120, angle: -Math.PI / 2, color: '#0F172A', isPolice: true },
-    ];
-    const trafficList: AmbientTraffic[] = trafficDefs.map((d) => {
-      const rig = createVehicleModel({
-        bodyHex: d.color,
-        accentHex: d.isPolice ? '#38BDF8' : '#E2E8F0',
-        isPolice: d.isPolice,
-        shadowTex,
+    const trafficList=trafficRef.current.map((car)=>{
+      const rig=createVehicleModel({
+        bodyHex:car.color,accentHex:car.isPolice?'#38BDF8':'#E2E8F0',isPolice:car.isPolice,shadowTex,
       });
-      rig.group.position.set(d.x / SCALE, 0, d.y / SCALE);
-      rig.group.rotation.y = Math.atan2(Math.cos(d.angle), Math.sin(d.angle));
+      rig.group.position.set(car.x/SCALE,0,car.y/SCALE);
+      rig.group.rotation.y=Math.atan2(Math.cos(car.angle),Math.sin(car.angle));
       scene.add(rig.group);
-      return { ...d, rig };
+      return {car,rig};
     });
 
     // 3D Police Helicopter for Downtown Bank Heist
@@ -999,13 +1031,13 @@ export function HackCityWorld({
               onTalkRef.current(id);
               return;
             }
-            waypointRef.current = { x: agent.x + 28, y: agent.y + 28 };
+            startWalkTo({ x: agent.x + 28, y: agent.y + 28 });
             return;
           }
         }
 
         if (!playerRef.current.inVehicleId) {
-          waypointRef.current = { x: wx, y: wy };
+          startWalkTo({ x: wx, y: wy });
         }
       }
     };
@@ -1083,6 +1115,50 @@ export function HackCityWorld({
       frameId = window.setTimeout(poll, 5);
     }
 
+    let previousCheckpoint=false;
+    function resolveNewCheckpoint() {
+      const barriers=cityPhysics.colliders.filter(body=>body.checkpointOnly);
+      const touches=(shape:Body['shape'])=>barriers.some(body=>overlaps(shape,body.shape));
+      for(const car of vehiclesRef.current) {
+        if(!touches(vehicleShape(car)))continue;
+        const blocked=carBlocked('vehicle:'+car.id,false,true);
+        const safe=nearestClear(car,p=>blocked({...p,angle:car.angle}),180);
+        if(!safe)continue;
+        car.x=safe.x;car.y=safe.y;car.speed=0;
+        const rig=drivableRigs.get(car.id);
+        if(rig)rig.group.position.set(car.x/SCALE,0,car.y/SCALE);
+      }
+      for(const car of trafficRef.current) {
+        if(!touches(vehicleShape(car,true)))continue;
+        const blocked=carBlocked(car.id,true,true);
+        // Retreat to a clear point on the same lane, like a car waiting behind the barricade.
+        let safe:Point|null=null;
+        for(let distance=4;distance<=180&&!safe;distance+=4) {
+          for(const direction of [-1,1]) {
+            const p={x:car.x+Math.cos(car.angle)*distance*direction,y:car.y+Math.sin(car.angle)*distance*direction};
+            if(!blocked({...p,angle:car.angle})){safe=p;break;}
+          }
+        }
+        if(safe){car.x=safe.x;car.y=safe.y;}
+      }
+      for(const id of NPC_ORDER) {
+        const agent=npcAgentsRef.current[id];
+        if(touches(circle(agent.x,agent.y,NPC_RADIUS))) {
+          const safe=nearestClear(agent,walkerBlocked('npc:'+id,NPC_RADIUS,true),130);
+          if(safe){agent.x=safe.x;agent.y=safe.y;}
+        }
+      }
+      const p=playerRef.current;
+      if(p.inVehicleId) {
+        const car=vehiclesRef.current.find(v=>v.id===p.inVehicleId);
+        if(car){p.x=car.x;p.y=car.y;}
+      } else if(touches(circle(p.x,p.y,PLAYER_RADIUS))) {
+        const safe=nearestClear(p,walkerBlocked('player',PLAYER_RADIUS,true),130);
+        if(safe){p.x=safe.x;p.y=safe.y;}
+      }
+      routesRef.current.clear();
+    }
+
     function tick() {
       if (disposed) return;
       const dt = Math.min(0.05, clock.getDelta());
@@ -1101,6 +1177,9 @@ export function HackCityWorld({
       const isHeat = wState.weather === 'Heatwave';
       const isHeist = wState.cityEvent === 'Downtown Bank Heist in Progress';
       const isCheckpoint = wState.cityEvent === 'Police Checkpoint Lockdown';
+      if(isCheckpoint&&!previousCheckpoint)resolveNewCheckpoint();
+      if(isCheckpoint!==previousCheckpoint)routesRef.current.clear();
+      previousCheckpoint=isCheckpoint;
 
       // Dynamic Day/Night (Neon Sunset <-> Deep Midnight) & Weather Lighting
       const dayNight = computeDayNightTheme(wState.clockMinutes, wState.weather);
@@ -1286,30 +1365,17 @@ export function HackCityWorld({
             if (Math.abs(car.speed) < 5) car.speed = 0;
           }
 
-          if (Math.abs(car.speed) > 12) {
-            const steerDir = car.speed >= 0 ? 1 : -1;
-            const turnRate = 2.6 * Math.min(1, Math.abs(car.speed) / 140);
-            if (left) car.angle -= turnRate * steerDir * dt;
-            if (right) car.angle += turnRate * steerDir * dt;
+          let turn=0;
+          if(Math.abs(car.speed)>1) {
+            const steerDir=car.speed>=0?1:-1;
+            const turnRate=2.6*Math.min(1,Math.max(.17,Math.abs(car.speed)/140));
+            turn=((right?1:0)-(left?1:0))*turnRate*steerDir*dt;
           }
-
-          const nx = car.x + Math.cos(car.angle) * car.speed * dt;
-          const ny = car.y + Math.sin(car.angle) * car.speed * dt;
-          const preImpactSpeed = Math.abs(car.speed);
-          let crashed = false;
-
-          if (!isPositionBlocked(nx, car.y, 20, isCheckpoint, false)) {
-            car.x = nx;
-          } else {
-            if (preImpactSpeed > 95) crashed = true;
-            car.speed *= -0.25;
-          }
-          if (!isPositionBlocked(car.x, ny, 20, isCheckpoint, false)) {
-            car.y = ny;
-          } else {
-            if (preImpactSpeed > 95) crashed = true;
-            car.speed *= -0.25;
-          }
+          const preImpactSpeed=Math.abs(car.speed),direction=Math.sign(car.speed);
+          const movement=moveVehicle(car,car.speed*dt,turn,carBlocked('vehicle:'+car.id,false,isCheckpoint));
+          car.x=movement.x;car.y=movement.y;car.angle=movement.angle;
+          const crashed=movement.hit&&preImpactSpeed>95;
+          if(movement.hit)car.speed=0;
 
           // Spatial Awareness: Detect crashes or high-speed flybys near any NPC!
           const obsNow = Date.now();
@@ -1377,7 +1443,7 @@ export function HackCityWorld({
               Math.sin(car.angle)
             );
             for (const wheel of rig.wheels) {
-              wheel.rotation.x += (car.speed / SCALE) * dt * 2.2;
+              wheel.rotation.x += direction * movement.distance / SCALE * 2.2;
             }
           }
         }
@@ -1414,34 +1480,33 @@ export function HackCityWorld({
           vy -= camRightZ;
         }
 
-        if (vx === 0 && vy === 0 && waypointRef.current) {
-          const dx = waypointRef.current.x - p.x;
-          const dy = waypointRef.current.y - p.y;
-          const dist = Math.hypot(dx, dy);
-          if (dist > 10) {
-            vx = dx / dist;
-            vy = dy / dist;
-          } else {
-            waypointRef.current = null;
+        const blocked=walkerBlocked('player',PLAYER_RADIUS,isCheckpoint);
+        let autoDistance=Infinity;
+        if(vx===0&&vy===0&&waypointRef.current) {
+          const route=routePoint('player',p,waypointRef.current,blocked,nowMs);
+          if(route.done){waypointRef.current=null;routesRef.current.delete('player');}
+          else if(route.point){
+            const dx=route.point.x-p.x,dy=route.point.y-p.y;
+            autoDistance=Math.hypot(dx,dy);
+            if(autoDistance>0){vx=dx/autoDistance;vy=dy/autoDistance;}
           }
+        } else if(vx!==0||vy!==0) {
+          waypointRef.current=null;routesRef.current.delete('player');
         }
 
-        const mag = Math.hypot(vx, vy);
-        if (mag > 0.01) {
-          const espressoMult = espressoActive ? 1.45 : 1;
-          const moveSpeed = (boost ? 265 : 185) * espressoMult;
-          const dx = (vx / mag) * moveSpeed * dt;
-          const dy = (vy / mag) * moveSpeed * dt;
-
-          if (!isPositionBlocked(p.x + dx, p.y, 13, isCheckpoint, true)) {
-            p.x += dx;
-          }
-          if (!isPositionBlocked(p.x, p.y + dy, 13, isCheckpoint, true)) {
-            p.y += dy;
-          }
-          p.angle = Math.atan2(vy, vx);
-          p.walkCycle += dt * (boost || espressoActive ? 13.5 : 9.5);
-
+        const mag=Math.hypot(vx,vy);
+        let walkDistance=0;
+        if(mag>.01) {
+          const espressoMult=espressoActive?1.45:1;
+          const moveSpeed=(boost?265:185)*espressoMult;
+          const step=Math.min(autoDistance,moveSpeed*dt);
+          const movement=moveWalker(p,vx/mag*step,vy/mag*step,blocked);
+          p.x=movement.x;p.y=movement.y;walkDistance=movement.distance;
+          p.angle=Math.atan2(vy,vx);
+          if(movement.hit&&movement.distance<step*.45)replanIfBlocked('player',nowMs);
+        }
+        if(walkDistance>.01) {
+          p.walkCycle+=dt*(boost||espressoActive?13.5:9.5);
           // Articulated 3D Walk Stride
           const swing = Math.sin(p.walkCycle) * 0.65;
           playerRig.leftLeg.rotation.x = swing;
@@ -1519,24 +1584,28 @@ export function HackCityWorld({
             isRain || (isCheckpoint && id !== 'marcus')
               ? route.shelter
               : route.patrol[agent.waypointIdx % route.patrol.length];
-          const dx = targetPt.x - agent.x;
-          const dy = targetPt.y - agent.y;
-          const dTarget = Math.hypot(dx, dy);
-
-          if (dTarget > 5) {
-            isMoving = true;
-            const npcSpeed = emotion === 'Panicked' ? 58 : isRain ? 44 : 30;
-            const step = Math.min(dTarget, npcSpeed * dt);
-            agent.x += (dx / dTarget) * step;
-            agent.y += (dy / dTarget) * step;
-            agent.walkCycle += dt * (emotion === 'Panicked' ? 9 : 5.5);
-
-            const moveYaw = Math.atan2(dx, dy);
-            let dRot = moveYaw - rig.group.rotation.y;
-            while (dRot > Math.PI) dRot -= Math.PI * 2;
-            while (dRot < -Math.PI) dRot += Math.PI * 2;
-            rig.group.rotation.y += dRot * Math.min(1, dt * 6);
-          } else if (!isRain && !(isCheckpoint && id !== 'marcus')) {
+          const routeId='npc:'+id;
+          const blocked=walkerBlocked(routeId,NPC_RADIUS,isCheckpoint);
+          const navigation=routePoint(routeId,agent,targetPt,blocked,nowMs);
+          if(navigation.point) {
+            const dx=navigation.point.x-agent.x,dy=navigation.point.y-agent.y;
+            const dTarget=Math.hypot(dx,dy);
+            const npcSpeed=emotion==='Panicked'?58:isRain?44:30;
+            const step=Math.min(dTarget,npcSpeed*dt);
+            const movement=moveWalker(agent,dx/dTarget*step,dy/dTarget*step,blocked);
+            const mx=movement.x-agent.x,my=movement.y-agent.y;
+            agent.x=movement.x;agent.y=movement.y;
+            isMoving=movement.distance>.01;
+            if(movement.hit&&movement.distance<step*.45)replanIfBlocked(routeId,nowMs);
+            if(isMoving) {
+              agent.walkCycle+=dt*(emotion==='Panicked'?9:5.5);
+              const moveYaw=Math.atan2(mx,my);
+              let dRot=moveYaw-rig.group.rotation.y;
+              while(dRot>Math.PI)dRot-=Math.PI*2;
+              while(dRot< -Math.PI)dRot+=Math.PI*2;
+              rig.group.rotation.y+=dRot*Math.min(1,dt*6);
+            }
+          } else if (navigation.done && !isRain && !(isCheckpoint && id !== 'marcus')) {
             agent.waitTimer -= dt;
             if (agent.waitTimer <= 0) {
               agent.waypointIdx = (agent.waypointIdx + 1) % route.patrol.length;
@@ -1643,30 +1712,16 @@ export function HackCityWorld({
       }
 
       // 3. Animate Ambient 3D Traffic & Police Cruisers
-      for (const car of trafficList) {
-        const speedMult = car.isPolice && (isHeist || isCheckpoint) ? 1.55 : 1;
-        const distToPlayer = Math.hypot(car.x - p.x, car.y - p.y);
-        if (distToPlayer > 78) {
-          car.x += car.vx * speedMult * dt;
-          car.y += car.vy * speedMult * dt;
-          for (const wheel of car.rig.wheels) {
-            wheel.rotation.x += 12 * speedMult * dt;
-          }
-        }
-        if (car.x > WORLD_WIDTH + 80) car.x = -80;
-        if (car.x < -80) car.x = WORLD_WIDTH + 80;
-        if (car.y > 1220) car.y = -60;
-        if (car.y < -80) car.y = 1210;
-
-        car.rig.group.position.set(car.x / SCALE, 0, car.y / SCALE);
-
-        if (car.isPolice && car.rig.sirenRed && car.rig.sirenBlue) {
-          const active = isHeist || isCheckpoint;
-          const flash = Math.floor(elapsed * 10) % 2 === 0;
-          (car.rig.sirenRed.material as THREE.MeshStandardMaterial).emissiveIntensity =
-            active ? (flash ? 3.5 : 0.2) : 0.15;
-          (car.rig.sirenBlue.material as THREE.MeshStandardMaterial).emissiveIntensity =
-            active ? (flash ? 0.2 : 3.5) : 0.15;
+      for(const {car,rig} of trafficList) {
+        const speedMult=car.isPolice&&(isHeist||isCheckpoint)?1.55:1;
+        const distance=advanceTraffic(car,dt,speedMult,carBlocked(car.id,true,isCheckpoint));
+        for(const wheel of rig.wheels)wheel.rotation.x+=distance/SCALE*2.2;
+        rig.group.position.set(car.x/SCALE,0,car.y/SCALE);
+        if(car.isPolice&&rig.sirenRed&&rig.sirenBlue) {
+          const active=isHeist||isCheckpoint;
+          const flash=Math.floor(elapsed*10)%2===0;
+          (rig.sirenRed.material as THREE.MeshStandardMaterial).emissiveIntensity=active?(flash?3.5:.2):.15;
+          (rig.sirenBlue.material as THREE.MeshStandardMaterial).emissiveIntensity=active?(flash?.2:3.5):.15;
         }
       }
 
@@ -1832,15 +1887,7 @@ export function HackCityWorld({
             Math.hypot(liveQuest.targetX - p.x, liveQuest.targetY - p.y) < 125
         );
 
-        let nearbyVehicleName: string | null = null;
-        if (!p.inVehicleId) {
-          for (const v of vehiclesRef.current) {
-            if (Math.hypot(v.x - p.x, v.y - p.y) < 72) {
-              nearbyVehicleName = v.name;
-              break;
-            }
-          }
-        }
+        const nearbyVehicleName=p.inVehicleId?null:reachableCar(p,isCheckpoint)?.name??null;
 
         const nextDistrict = getDistrictLabel(p.x, p.y);
         const speedMph = activeCar
@@ -2108,13 +2155,7 @@ export function HackCityWorld({
                 key={id}
                 type="button"
                 onClick={() => {
-                  playerRef.current.inVehicleId = null;
-                  onVehicleChangeRef.current?.(null);
-                  waypointRef.current = {
-                    x: spot.spawnPlayerX,
-                    y: spot.spawnPlayerY,
-                  };
-                  onFocusNpc(id);
+                  if(startWalkTo({x:spot.spawnPlayerX,y:spot.spawnPlayerY}))onFocusNpc(id);
                 }}
                 className="px-2 py-1 rounded text-xs font-medium text-slate-200 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap"
               >
@@ -2126,12 +2167,7 @@ export function HackCityWorld({
             <button
               type="button"
               onClick={() => {
-                playerRef.current.inVehicleId = null;
-                onVehicleChangeRef.current?.(null);
-                waypointRef.current = {
-                  x: activeQuest.targetX,
-                  y: activeQuest.targetY,
-                };
+                startWalkTo({x:activeQuest.targetX,y:activeQuest.targetY});
               }}
               className="px-2 py-1 rounded text-xs font-semibold text-cyan-200 bg-cyan-500/20 hover:bg-cyan-500/35 transition-colors whitespace-nowrap"
             >
@@ -2142,12 +2178,7 @@ export function HackCityWorld({
             <button
               type="button"
               onClick={() => {
-                playerRef.current.inVehicleId = null;
-                onVehicleChangeRef.current?.(null);
-                waypointRef.current = {
-                  x: PIER9_INTERCEPT_POS.x,
-                  y: PIER9_INTERCEPT_POS.y - 35,
-                };
+                startWalkTo({x:PIER9_INTERCEPT_POS.x,y:PIER9_INTERCEPT_POS.y-35});
               }}
               className="px-2 py-1 rounded text-xs font-semibold text-amber-200 bg-amber-500/20 hover:bg-amber-500/35 transition-colors whitespace-nowrap"
             >
