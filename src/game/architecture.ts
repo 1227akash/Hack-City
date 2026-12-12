@@ -89,6 +89,13 @@ function canopyMesh(mat:THREE.Material,width:number) {
   mesh.scale.set(width,.38,1.4);mesh.castShadow=true;return mesh;
 }
 
+// Conservative height for camera occlusion (including roof details).
+export function cityBuildingHeight(b: CityBuilding) {
+  const profile = designs[b.id] ?? designs['synth-records'];
+  return profile.ground + profile.floors * profile.floor +
+    (profile.style === 'glass' ? 4.7 : 2.7);
+}
+
 /** Each landmark has a distinct architectural language, floor heights and real 3D fenestration.
  * Batched glass, mullions, stonework and roof details keep draw calls bounded by material. */
 export function createCityBuilding(b:CityBuilding, scale:number, maxAniso:number) {

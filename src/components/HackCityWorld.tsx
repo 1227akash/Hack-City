@@ -16,7 +16,9 @@ import {
 } from 'lucide-react';
 import { computeDayNightTheme } from '../game/dayNightTheme';
 import { createRoadNetwork, createSurfaceTexture, tileTop } from '../game/citySurfaces';
-import { createCityBuilding } from '../game/architecture';
+import { createCityBuilding, cityBuildingHeight } from '../game/architecture';
+import { behindYaw, cameraClearance, cameraElevation, createFollowCamera, orbitCamera, recenterFollowCamera,
+  updateCameraClearance, updateFollowCamera, walkInput, wrapAngle } from '../game/followCamera';
 import { createPalmTree3D, createStreetLandscaping } from '../game/landscaping';
 import {
   PLAYER_RADIUS, NPC_RADIUS, advanceTraffic, circle, clearSegment, createAmbientTraffic, createCollisionWorld,
@@ -154,6 +156,11 @@ function getAmbientBark(
 // Pre-allocated scratch vectors (zero GC in render loop)
 const _camTarget = new THREE.Vector3();
 const _camDesired = new THREE.Vector3();
+const _camAnchor = new THREE.Vector3();
+const CAMERA_OBSTACLES = BUILDINGS.map(b => ({
+  min: { x: b.x / SCALE - .12, y: 0, z: b.y / SCALE - .12 },
+  max: { x: (b.x + b.w) / SCALE + .12, y: cityBuildingHeight(b), z: (b.y + b.h) / SCALE + .12 },
+}));
 const _projVec = new THREE.Vector3();
 const _rayMouse = new THREE.Vector2();
 const _rayHit = new THREE.Vector3();
@@ -349,7 +356,7 @@ export function HackCityWorld({
 
   const cameraCtrlRef = useRef({
     mode: 'chase' as 'chase' | 'aerial',
-    yawOffset: 0,
+    follow: createFollowCamera(playerRef.current.angle),
     distance: 14.5,
     dragging: false,
     lastMouseX: 0,
@@ -470,6 +477,7 @@ export function HackCityWorld({
     onVehicleChangeRef.current?.(null);
     p.x=safe.x;p.y=safe.y;
     p.angle=Math.atan2(agent.y-safe.y,agent.x-safe.x);
+    recenterFollowCamera(cameraCtrlRef.current.follow,p.angle);
     waypointRef.current=null;
     routesRef.current.delete('player');
   }, [teleportTarget]);
@@ -663,10 +671,11 @@ export function HackCityWorld({
     environmentRoom.dispose();
     pmrem.dispose();
 
-    const camera = new THREE.PerspectiveCamera(56, 1, 0.3, 420);
+    const camera = new THREE.PerspectiveCamera(56, 1, 0.12, 420);
     const initX = playerRef.current.x / SCALE;
     const initZ = playerRef.current.y / SCALE;
-    camera.position.set(initX + 12, 9.5, initZ + 12);
+    const initYaw = behindYaw(playerRef.current.angle);
+    camera.position.set(initX + Math.sin(initYaw) * 14.5, 7.6, initZ + Math.cos(initYaw) * 14.5);
     camera.lookAt(initX, 1.5, initZ);
 
     // Balanced 3-Point Warm/Cool Vice City Night Lighting
@@ -994,12 +1003,13 @@ export function HackCityWorld({
       if (!cameraCtrlRef.current.dragging) return;
       const dx = e.clientX - cameraCtrlRef.current.lastMouseX;
       cameraCtrlRef.current.lastMouseX = e.clientX;
-      cameraCtrlRef.current.yawOffset -= dx * 0.007;
+      orbitCamera(cameraCtrlRef.current.follow, -dx * 0.007, performance.now());
     };
 
     const onPointerUp = (e: PointerEvent) => {
       if (cameraCtrlRef.current.dragging) {
         cameraCtrlRef.current.dragging = false;
+        orbitCamera(cameraCtrlRef.current.follow, 0, performance.now());
         return;
       }
       if (e.button !== 0) return;
@@ -1042,6 +1052,13 @@ export function HackCityWorld({
       }
     };
 
+    const cancelOrbit = () => {
+      if (cameraCtrlRef.current.dragging) {
+        cameraCtrlRef.current.dragging = false;
+        orbitCamera(cameraCtrlRef.current.follow, 0, performance.now());
+      }
+    };
+
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       cameraCtrlRef.current.distance = THREE.MathUtils.clamp(
@@ -1056,6 +1073,8 @@ export function HackCityWorld({
     canvas.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', cancelOrbit);
+    window.addEventListener('blur', cancelOrbit);
     canvas.addEventListener('wheel', onWheel, { passive: false });
     canvas.addEventListener('contextmenu', onContextMenu);
 
@@ -1335,8 +1354,10 @@ export function HackCityWorld({
 
       // Keyboard Camera Orbit Q / R
       const keys = keysRef.current;
-      if (keys.has('q')) cameraCtrlRef.current.yawOffset += dt * 1.8;
-      if (keys.has('r')) cameraCtrlRef.current.yawOffset -= dt * 1.8;
+      const cameraCtrl = cameraCtrlRef.current;
+      const manualOrbit = cameraCtrl.dragging || keys.has('q') || keys.has('r');
+      if (keys.has('q')) orbitCamera(cameraCtrl.follow, dt * 1.8, frameNow);
+      if (keys.has('r')) orbitCamera(cameraCtrl.follow, -dt * 1.8, frameNow);
 
       const dpad = dpadRef.current;
       const up = keys.has('w') || keys.has('arrowup') || dpad.up;
@@ -1346,6 +1367,7 @@ export function HackCityWorld({
       const boost = keys.has('shift');
 
       const p = playerRef.current;
+      const frameStartX = p.x, frameStartY = p.y, frameStartAngle = p.angle;
 
       // 1. Update Player or Driven 3D Vehicle
       if (p.inVehicleId) {
@@ -1455,30 +1477,9 @@ export function HackCityWorld({
           );
         }
 
-        // Camera-relative movement on foot!
-        const camForwardX = Math.sin(cameraCtrlRef.current.yawOffset);
-        const camForwardZ = Math.cos(cameraCtrlRef.current.yawOffset);
-        const camRightX = Math.cos(cameraCtrlRef.current.yawOffset);
-        const camRightZ = -Math.sin(cameraCtrlRef.current.yawOffset);
-
-        let vx = 0;
-        let vy = 0;
-        if (up) {
-          vx -= camForwardX;
-          vy -= camForwardZ;
-        }
-        if (down) {
-          vx += camForwardX;
-          vy += camForwardZ;
-        }
-        if (right) {
-          vx += camRightX;
-          vy += camRightZ;
-        }
-        if (left) {
-          vx -= camRightX;
-          vy -= camRightZ;
-        }
+        // Camera-relative input is latched while held, preventing auto-orbit
+        // feedback from changing the direction of a single movement command.
+        let { vx, vy } = walkInput(cameraCtrl.follow, up, down, left, right, manualOrbit);
 
         const blocked=walkerBlocked('player',PLAYER_RADIUS,isCheckpoint);
         let autoDistance=Infinity;
@@ -1502,7 +1503,7 @@ export function HackCityWorld({
           const step=Math.min(autoDistance,moveSpeed*dt);
           const movement=moveWalker(p,vx/mag*step,vy/mag*step,blocked);
           p.x=movement.x;p.y=movement.y;walkDistance=movement.distance;
-          p.angle=Math.atan2(vy,vx);
+          if(walkDistance>.01) p.angle=Math.atan2(p.y-frameStartY,p.x-frameStartX);
           if(movement.hit&&movement.distance<step*.45)replanIfBlocked('player',nowMs);
         }
         if(walkDistance>.01) {
@@ -1748,34 +1749,30 @@ export function HackCityWorld({
         camera.updateProjectionMatrix();
       }
 
-      if (cameraCtrlRef.current.mode === 'aerial') {
-        const d = cameraCtrlRef.current.distance * 1.65;
-        _camDesired.set(
-          px3 + Math.sin(cameraCtrlRef.current.yawOffset) * d * 0.65,
-          d * 1.25,
-          pz3 + Math.cos(cameraCtrlRef.current.yawOffset) * d * 0.65
-        );
-        _camTarget.set(px3, 0.8, pz3);
-      } else {
-        // Chase cam behind vehicle when driving, or smoothly orbiting behind player on foot
-        const baseYaw = activeCar
-          ? Math.atan2(-Math.cos(activeCar.angle), -Math.sin(activeCar.angle))
-          : cameraCtrlRef.current.yawOffset;
-        const dist =
-          cameraCtrlRef.current.distance + (activeCar ? 2.5 + speedRatio * 2.2 : 0);
-        const height = activeCar ? 6.4 : 7.6;
-
-        _camDesired.set(
-          px3 + Math.sin(baseYaw) * dist,
-          height,
-          pz3 + Math.cos(baseYaw) * dist
-        );
-        _camTarget.set(px3, activeCar ? 1.2 : 1.7, pz3);
-      }
-
-      camera.position.x = THREE.MathUtils.damp(camera.position.x, _camDesired.x, 6.5, dt);
-      camera.position.y = THREE.MathUtils.damp(camera.position.y, _camDesired.y, 6.5, dt);
-      camera.position.z = THREE.MathUtils.damp(camera.position.z, _camDesired.z, 6.5, dt);
+      const dx = p.x - frameStartX, dz = p.y - frameStartY;
+      const moved = Math.hypot(dx, dz) > .025;
+      const turned = !!activeCar && Math.abs(wrapAngle(p.angle - frameStartAngle)) > .005;
+      updateFollowCamera(cameraCtrl.follow, {
+        heading: p.angle, moved: moved || turned,
+        subject: activeCar ? activeCar.id : 'walk', driving: !!activeCar,
+        signedSpeed: dt > 0 ? (dx * Math.cos(p.angle) + dz * Math.sin(p.angle)) / dt : 0,
+        speedRatio, mode: cameraCtrl.mode, zoom: cameraCtrl.distance,
+        manualOrbit, now: frameNow, dt,
+      });
+      const follow = cameraCtrl.follow;
+      const sin = Math.sin(follow.yaw), cos = Math.cos(follow.yaw);
+      const focusHeight = activeCar ? 1.2 : 1.7;
+      // Smooth the orbit angle and radius rather than world coordinates; a 180°
+      // turn must go around the player, never through them or leave them behind.
+      _camAnchor.set(px3, focusHeight, pz3);
+      _camDesired.set(px3 + sin * follow.distance, follow.height, pz3 + cos * follow.distance);
+      const clearance = updateCameraClearance(follow,
+        cameraClearance(_camAnchor, _camDesired, CAMERA_OBSTACLES), dt);
+      camera.position.copy(_camAnchor).lerp(_camDesired, clearance);
+      camera.position.y = cameraElevation(focusHeight, follow.height, clearance);
+      // Look slightly ahead in the current view, keeping the actor in frame.
+      const lead = follow.lead * clearance;
+      _camTarget.set(px3 - sin * lead, focusHeight, pz3 - cos * lead);
       camera.lookAt(_camTarget);
 
       // 6. Animate 3D Falling Neon Rain Volume around Player
@@ -1930,6 +1927,8 @@ export function HackCityWorld({
       canvas.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', cancelOrbit);
+      window.removeEventListener('blur', cancelOrbit);
       canvas.removeEventListener('wheel', onWheel);
       canvas.removeEventListener('contextmenu', onContextMenu);
       canvas.removeEventListener('webglcontextlost', onContextLost);
